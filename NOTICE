@@ -18,6 +18,8 @@ in the source. The upstream MIT-licensed code is not included in this repository
 
 skills/triage-validation/SKILL.md condenses ideas from the vulnerability triage brocards
 published in the Trail of Bits skills repository (https://github.com/trailofbits/skills).
-The text here is a paraphrase. See that repository for its licence.
+That repository is licensed under Creative Commons Attribution-ShareAlike 4.0
+International (CC BY-SA 4.0). The text here restates the ideas of brocards #2, #4 and #5
+in new words and copies no passages.
 
 The remaining skills, hooks, tools and documents are original to this project.
