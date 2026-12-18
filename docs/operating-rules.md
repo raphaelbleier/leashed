@@ -6,7 +6,7 @@ This session runs with an isolated config (`.claude-home`, via `tools/claude-she
 
 ## Hard rules
 
-- **No AI attribution anywhere.** That covers commits, reports, comments and emails: no Co-Authored-By, no "generated with", no robot emoji. Reports go out under the researcher's name alone.
+- **AI disclosure follows the program's rule.** Where a program requires disclosure, the report says so in one line (see `skills/report-writing`). Otherwise commits, reports, comments and emails carry no tool attribution: no Co-Authored-By, no "generated with". The researcher signs the report and answers for it.
 - **Secrets** live only in gitignored `secrets/*.env` files with mode 600. Don't print them into reports or logs.
 - **Large downloads** (JS bundles, APKs, wordlists, profiles) go to `$LEASHED_DATA/`.
 - **All target traffic goes through the chain:** browser or curl -> Caido `127.0.0.1:8080` -> enforcer -> VPN.
