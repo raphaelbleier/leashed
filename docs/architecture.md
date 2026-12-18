@@ -23,7 +23,7 @@ Leashed has four layers. The first two act on what the agent sends. The last two
   - passes only exact `support_hosts` (hosts the in-scope app loads, never tested) and a short list of platform hosts
     without identity headers
 - `tcpgate` (`tools/enforcer/tcpgate.py`) is a SOCKS5 gate for raw TCP. It accepts CONNECT only, by host name, and only
-  to the exact `host:port` pairs under `tcp_targets`. IP literals are refused.
+  to the exact `host:port` pairs under `tcp_targets`. IP literals are refused unless listed there.
 - `toolbox` is the container where curl and proof-of-concept scripts run.
 
 The enforcer also writes the union of active scopes to `active-scope.yaml`. The hooks read it.

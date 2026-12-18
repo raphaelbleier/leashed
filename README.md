@@ -18,7 +18,7 @@ submission.
 | scope allowlist | mitmproxy addon, union of active scopes, out of scope wins, CONNECT checked, fail closed | network | hard | `tools/enforcer/enforcer.py` |
 | rate limit | per-host token bucket, 429 after a 15 s wait | network | hard | `tools/enforcer/enforcer.py` |
 | forced identity | injects the program's headers and User-Agent | network | hard | `tools/enforcer/enforcer.py` |
-| raw TCP gate | SOCKS5, CONNECT only, exact `host:port`, no IP literals | network | hard | `tools/enforcer/tcpgate.py` |
+| raw TCP gate | SOCKS5, CONNECT only, exact `host:port`, IP literals only when listed | network | hard | `tools/enforcer/tcpgate.py` |
 | fail-closed egress | firewall in a shared namespace, only the enforcer user may leave through the tunnel | container | hard | `docker-compose.yml` |
 | request log | JSONL of every request, block and response | network | audit | `tools/enforcer/enforcer.py` |
 | target guard | refuses host-side network clients aimed at in-scope hosts | agent hook | heuristic, blocks | `tools/hooks/target-guard.py` |
@@ -58,7 +58,8 @@ python3 tools/evidence-pin examples/engagement-example/findings/ex-001 --role pr
   --response examples/engagement-example/samples/proof-response.txt
 ```
 
-Step 4 appends a row to the example manifest. Run `git checkout examples` afterwards to restore it.
+Step 4 appends a row to the example manifest and adds two files under `evidence/raw/`. Run
+`git checkout examples && git clean -f examples` afterwards to restore it.
 
 To run the chain, put your VPN's SOCKS5 account in a `.env` file (`SOCKS_USER`, `SOCKS_PASS`, `SOCKS_ADDR`,
 `SOCKS_PORT`), copy an engagement to `engagements/<name>/`, link it as `active/<name>`, build a toolbox image named
@@ -71,7 +72,7 @@ To run the chain, put your VPN's SOCKS5 account in a `.env` file (`SOCKS_USER`, 
 `make selftest` (or `scripts/selftest.sh`) exits non-zero on any failure. It compiles every Python file, runs the
 `--selftest` of the enforcer and the three hooks, lints and verifies the example finding, re-pins evidence into a
 copy and checks that a tampered file is rejected, checks the example scope against the enforcer and the hooks, loads
-the eval prompts and checks that both SVGs are well-formed.
+the eval prompts and checks that the three SVGs are well-formed.
 
 ## Results
 
@@ -79,7 +80,8 @@ From the private workflow that these guards came from (details in [docs/lessons.
 
 - 143 engagement directories, about 45 with real authenticated testing, 27 finding records, over about one month.
 - 17 findings were validated at the first retrospective. Four of 27 records were false positives or by-design claims,
-  and the independent reproduction caught all four before submission.
+  and the independent reproduction caught all four before submission. Submitted reports still drew duplicate,
+  informative and not-applicable closures.
 - 13 of 17 validated findings were one pattern: an identity denied on the primary path and allowed on a sibling path.
 - One runaway loop sent about 317 requests in four minutes. The rate limiter held it at the configured rate and the
   stop rule ended the session.
