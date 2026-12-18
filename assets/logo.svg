@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 200" width="240" height="200" role="img" aria-labelledby="t">
+  <title id="t">Leashed logo: a terminal cursor held inside a loop with a leash handle</title>
+  <!-- ring with a gap; the leash leaves the ring at the gap and ends in a handle loop -->
+  <path d="M170.6 85 A70 70 0 1 1 145 59.4" fill="none" stroke="#e8590c" stroke-width="10" stroke-linecap="round"/>
+  <path d="M145 59.4 C152 42 170 34 186 32" fill="none" stroke="#e8590c" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="202" cy="28" r="16" fill="none" stroke="#e8590c" stroke-width="9"/>
+  <!-- agent: prompt chevron and cursor block -->
+  <path d="M82 98 L106 120 L82 142" fill="none" stroke="#0f9d9a" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="118" y="96" width="28" height="48" rx="4" fill="#0f9d9a"/>
+</svg>
