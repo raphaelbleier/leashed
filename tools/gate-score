@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""gate-score: offline pre-gate scorer for hunt-high's feasibility gate. One ranked table per candidate list.
+
+    tools/gate-score --engagement h1-example ywh-example        # engagement slugs (scope.yaml)
+    tools/gate-score --ranked --top 25                          # newest programwatch ranked.json
+    tools/gate-score --program h1:acme --host app.acme.io --host '*.acme.io' --oos acme.io
+    tools/gate-score --all-engagements --calibrate notes/gate-score-gold.tsv
+
+No request ever goes to a target host. Data sources:
+  scope hosts        scope.yaml of an engagement, or programwatch ranked.json (+ bounty-targets-data)
+  signup/app host    Wayback Machine CDX + snapshot of <vendor>/pricing and <vendor>/ (links "Sign up", "Log in")
+  pricing signals    same snapshot text: free/trial, card, sales-only, roles/seats, SSO, KYC (regex, quoted lines)
+  hosting/edge       DoH (cloudflare-dns.com) CNAME/A + Team Cymru ASN over DNS: Google GFE, Cloudflare, Akamai, ...
+  platform limits    H1 anon GraphQL signal_requirements_setting (via bb-toolbox curl), YWH /programs/<slug>
+                     (credit cost, disabled, stats), Bugcrowd queue flag from ranked.json, bounty flags
+  dup pressure       tools/dupcheck pressure() (H1 hacktivity, YWH stats, Bugcrowd crowdstream)
+Everything is cached under ${LEASHED_DATA:-./data}/gatescore/ (Wayback 30 d, DNS/platform 1 d); --refresh ignores it.
+Verdicts are "on paper" (Wayback copies can be months old): HUNT = no hard fail and signup host in scope;
+CHECK = settle the single unknown listed; DROP = a hard fail (signup host out of scope, GFE egress block,
+YWH credits, H1 Signal without trial reports, paused, KYC, sales-only trial).
+Settings: --ywh-credits N (env LEASHED_YWH_CREDITS, default 8), --h1-trials N (env LEASHED_H1_TRIALS, default 0).
+Output: markdown table to stdout and notes/gate-score-<date>.md (--out), plus per-row evidence.
+"""
+import argparse, concurrent.futures as cf, datetime as dt, hashlib, html.parser, importlib.machinery, importlib.util
+import gzip, json, os, pathlib, re, subprocess, sys, threading, time, urllib.parse, urllib.request
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DATA = pathlib.Path(os.environ.get("LEASHED_GATESCORE_CACHE", (LEASHED_DATA + "/gatescore")))
+BTD = pathlib.Path((LEASHED_DATA + "/bounty-targets-data/data"))
+WATCH = pathlib.Path((LEASHED_DATA + "/programwatch"))
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) bb-gate-score"}
+TODAY = dt.date.today().isoformat()
+SLD = {"co", "com", "org", "net", "gov", "ac", "edu"}
+
+# ---------------------------------------------------------------- small helpers
+def reg_domain(h):
+    p = h.lower().strip(".").split(".")
+    if len(p) >= 3 and p[-2] in SLD and len(p[-1]) == 2:
+        return ".".join(p[-3:])
+    return ".".join(p[-2:])
+
+def cache_get(kind, key, ttl):
+    f = DATA / kind / (hashlib.sha1(key.encode()).hexdigest() + ".json")
+    if f.exists() and not ARGS.refresh and time.time() - f.stat().st_mtime < ttl:
+        try:
+            return json.loads(f.read_text()), f
+        except ValueError:
+            pass
+    return None, f
+
+def cache_put(f, obj):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(obj))
+
+_arch_lock, _arch_last, _arch_fail = threading.Lock(), [0.0], [0]
+def http(url, timeout=45, throttle=False, headers=None, final=False):
+    """GET -> (status, bytes) ; (0, b'') on failure. Archive.org requests are serialised at ~1/s."""
+    for i in range(2):
+        if throttle and _arch_fail[0] >= 4:
+            return (0, b"", url) if final else (0, b"")      # archive.org refuses us: stop hammering it this run
+        if throttle:
+            with _arch_lock:
+                time.sleep(max(0, _arch_last[0] + 1.5 - time.time()))
+                _arch_last[0] = time.time()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={**UA, "Accept-Encoding": "gzip", **(headers or {})}), timeout=timeout) as r:
+                b = r.read(2_500_000)
+                _arch_fail[0] = 0
+                if b[:2] == b"\x1f\x8b":
+                    b = gzip.decompress(b)
+                return (r.status, b, r.geturl()) if final else (r.status, b)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503) and i == 0:
+                time.sleep(8); continue
+            return (e.code, b"", url) if final else (e.code, b"")
+        except Exception:
+            if throttle: _arch_fail[0] += 1
+            time.sleep(1)
+    return (0, b"", url) if final else (0, b"")
+
+# ---------------------------------------------------------------- scope
+def host_match(host, pats):
+    host = host.lower()
+    for p in pats:
+        p = p.lower().strip()
+        if p.startswith("*."):
+            if host.endswith(p[1:]) or host == p[2:]:
+                return True
+        elif host == p:
+            return True
+    return False
+
+def clean_host(x):
+    x = re.sub(r"^[a-z]+://", "", str(x).strip().lower()).split("/")[0].split(":")[0].split("(")[0].strip()
+    return x if re.fullmatch(r"(\*\.)?[a-z0-9][a-z0-9.-]*\.[a-z]{2,}", x) else None
+
+def read_scope_yaml(path):
+    inn, oos, cur = [], [], None
+    for line in path.read_text().splitlines():
+        s = line.split("#")[0].rstrip()
+        if re.match(r"^in_scope:", s): cur = inn
+        elif re.match(r"^out_of_scope:", s): cur = oos
+        elif re.match(r"^\S", s): cur = None
+        elif cur is not None and s.strip().startswith("-"):
+            h = clean_host(s.strip()[1:].strip().strip("\"'"))
+            if h: cur.append(h)
+    return inn, oos
+
+PLAT = {"h1": "h1", "ywh": "ywh", "bc": "bc", "intigriti": "it", "it": "it", "hp": "hp", "indep": "indep"}
+
+def cand_from_engagement(slug):
+    d = ROOT / "engagements" / slug
+    if not (d / "scope.yaml").exists():
+        return None
+    inn, oos = read_scope_yaml(d / "scope.yaml")
+    m = re.match(r"([a-z0-9]+)-(.+)", slug)
+    plat, handle = (PLAT.get(m.group(1), "indep"), m.group(2)) if m and m.group(1) in PLAT else ("indep", slug)
+    return {"key": slug, "name": handle, "plat": plat, "handle": handle, "in": inn, "oos": oos, "ranked": {}}
+
+def btd_scope(plat, handle, url):
+    """In-scope hosts for a programwatch candidate from bounty-targets-data."""
+    f = {"h1": "hackerone_data.json", "it": "intigriti_data.json", "bc": "bugcrowd_data.json", "ywh": "yeswehack_data.json"}.get(plat)
+    if not f or not (BTD / f).exists():
+        return [], []
+    key = handle.lower()
+    for p in json.loads((BTD / f).read_text()):
+        pu = str(p.get("url") or "").lower()
+        if pu.rstrip("/").endswith("/" + key) or str(p.get("handle", "")).lower() == key or str(p.get("id", "")).lower() == key:
+            t = p.get("targets") or {}
+            ident = lambda l: [h for x in l if (h := clean_host(x.get("asset_identifier") or x.get("target") or x.get("endpoint") or ""))]
+            return ident(t.get("in_scope") or []), ident(t.get("out_of_scope") or [])
+    return [], []
+
+def cands_from_ranked(path, top):
+    rows = json.loads(pathlib.Path(path).read_text())
+    rows = [r for r in rows if not r.get("engaged")][:top]
+    out = []
+    for r in rows:
+        inn, oos = btd_scope(r["plat"], r["handle"], r.get("url", ""))
+        inn = inn or [h for h in (clean_host(x) for x in r.get("saas", [])) if h]
+        out.append({"key": f"{r['plat']}-{r['handle']}", "name": r.get("name") or r["handle"], "plat": r["plat"], "handle": r["handle"],
+                    "in": inn, "oos": oos, "ranked": r})
+    return out
+
+# ---------------------------------------------------------------- Wayback: signup host + pricing signals
+class Page(html.parser.HTMLParser):
+    def __init__(self, base):
+        super().__init__(convert_charrefs=True)
+        self.base, self.anchors, self.text, self._a, self._skip = base, [], [], None, 0
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "svg"): self._skip += 1
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            self._a = [urllib.parse.urljoin(self.base, href), []]
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg"): self._skip = max(0, self._skip - 1)
+        if tag == "a" and self._a:
+            self.anchors.append((" ".join(self._a[1]).strip(), self._a[0])); self._a = None
+        if tag in ("p", "li", "div", "h1", "h2", "h3", "h4", "tr", "td", "br", "section"): self.text.append("\n")
+    def handle_data(self, data):
+        if self._skip: return
+        t = data.strip()
+        if t:
+            self.text.append(t + " ")
+            if self._a: self._a[1].append(t)
+
+SIGNUP_RE = re.compile(r"sign ?up|get started|start (for )?free|start now|try (it )?(for )?free|free trial|create (an |your )?(free )?account|register|log ?in|sign ?in|launch app|open app|go to app|dashboard", re.I)
+SIGNALS = {
+    "free": r"free (plan|forever|tier|trial|account|to start|version)|try (it )?for free|start (for )?free|\$ ?0\b|€ ?0\b|\b(7|14|15|30)[- ]day (free )?trial|free for",
+    "no_card": r"no (credit )?card( required| needed)?",
+    "card": r"(credit )?card (is )?required|requires? a (credit )?card|enter (your )?(credit )?card|payment method required",
+    "sales_only": r"(contact|talk to) (our )?sales|book a demo|request (a )?demo|schedule a demo|get a demo",
+    "roles": r"\b(roles?|permissions?|team members?|seats?|collaborators?|invite (your )?(team|members|users)|viewer|workspaces?|organi[sz]ations?)\b",
+    "sso": r"\bSSO\b|\bSAML\b|\bSCIM\b",
+    "kyc": r"\bKY[CB]\b|verify your (identity|business)|business verification|identity verification|know your (customer|business)",
+}
+THIRD_PARTY = ("google.com", "apple.com", "facebook.com", "github.com", "gitlab.com", "linkedin.com", "microsoft.com", "microsoftonline.com", "twitter.com", "x.com",
+               "stripe.com", "calendly.com", "typeform.com", "hubspot.com", "zendesk.com", "intercom.io", "youtube.com", "slack.com", "okta.com", "auth0.com",
+               "atlassian.com", "salesforce.com", "amazon.com", "play.google.com", "apps.apple.com", "cloudflare.com", "g2.com", "capterra.com", "trustpilot.com")
+
+def wayback_page(url):
+    """Latest 200 snapshot of url -> {ts, orig, anchors, signals, n} or {} (cached 30 d)."""
+    hit, f = cache_get("wayback", url, 30 * 86400)
+    if hit is not None:
+        return hit
+    q = "https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode({"url": url, "output": "json", "fl": "timestamp,original,statuscode", "limit": "-3"})
+    st, b = http(q, throttle=True)
+    if st != 200:
+        return {"err": f"cdx http {st}"}            # not cached: transient
+    rows = json.loads(b or "[]")
+    res = {}
+    rows = [r for r in rows[1:] if r[2] in ("200", "301", "302", "307", "308")][-1:]
+    if rows:
+        ts, orig, _ = rows[-1]
+        st, body, fin = http(f"https://web.archive.org/web/{ts}id_/{orig}", throttle=True, final=True)
+        m = re.search(r"/web/\d+(?:id_)?/(https?://.+)$", fin)
+        fin = m.group(1) if m else orig
+        if st == 200:
+            p = Page(fin)
+            try:
+                p.feed(body.decode("utf8", "replace"))
+            except Exception:
+                pass
+            text = re.sub(r"[ \t]+", " ", "".join(p.text))
+            lines = [l.strip() for l in text.splitlines() if 3 < len(l.strip()) < 400]
+            sig = {}
+            for name, rx in SIGNALS.items():
+                for l in lines:
+                    if re.search(rx, l, re.I):
+                        sig[name] = l[:110]; break
+            res = {"ts": ts, "orig": orig, "final": fin, "anchors": [a for a in p.anchors if SIGNUP_RE.search(a[0] + " " + a[1])][:40], "signals": sig, "n": len(lines)}
+        else:
+            return {"err": f"snapshot http {st}"}
+    cache_put(f, res)
+    return res
+
+def signup_gate(c, roots):
+    """-> dict(g2=(state, note), pricing=signals, snap=ts)"""
+    pages, sig, anchors = [], {}, []
+    for root in roots[:2]:
+        for path in ("/pricing", "/"):
+            for host in (root, "www." + root):
+                pg = wayback_page(host + path)
+                if pg.get("anchors") is not None and pg.get("ts"):
+                    pages.append(pg)
+                    anchors += pg["anchors"]
+                    for k, v in pg["signals"].items():
+                        sig.setdefault(k, v)
+                    break
+    if not pages:
+        return {"g2": ("UNK", "no Wayback snapshot of pricing/home"), "sig": {}, "snap": None}
+    hosts = {}
+    for text, href in anchors:
+        h = (urllib.parse.urlparse(href).hostname or "").lower()
+        if not h or reg_domain(h) in THIRD_PARTY or re.search(r"\.(png|jpg|svg|pdf)$", href): continue
+        hosts.setdefault(h, (text, href))
+    snap = max(p["ts"] for p in pages)[:8]
+    if not hosts:
+        return {"g2": ("UNK", "snapshot has no sign-up/log-in links (JS-rendered?)"), "sig": sig, "snap": snap}
+    vendor_regs = {reg_domain(h) for h in c["in"]}
+    own = {h: v for h, v in hosts.items() if reg_domain(h) in vendor_regs or any(reg_domain(h) == r for r in roots)}
+    foreign = {h: v for h, v in hosts.items() if h not in own}
+    pool = own or foreign
+    good = [h for h in pool if host_match(h, c["in"]) and not host_match(h, c["oos"])]
+    if good:
+        return {"g2": ("PASS", f"{good[0]} in scope (\"{pool[good[0]][0][:30]}\")"), "sig": sig, "snap": snap}
+    h0 = sorted(pool, key=lambda h: (not re.search(r"sign|start|register|app|account", pool[h][0] + pool[h][1], re.I), h))[0]
+    kind = "OOS" if host_match(h0, c["oos"]) else "not in scope"
+    # hard FAIL only for a vendor-owned host reached by a real sign-up link. Login/support links, and an apex/www
+    # signup that creates a tenant under an in-scope wildcard (example.com -> x.example.com), stay WARN.
+    signup_link = bool(re.search(r"sign ?up|get started|start|try|free|register|create", pool[h0][0], re.I))
+    wild = any(p.startswith("*.") and h0.lstrip("w.").endswith(p[2:]) for p in c["in"]) or any(p.startswith("*.") and p[2:] == reg_domain(h0) for p in c["in"])
+    strong = own and signup_link and not wild
+    return {"g2": ("FAIL" if strong else "WARN", f"signup/login host {h0} {kind} (\"{pool[h0][0][:30]}\")"), "sig": sig, "snap": snap}
+
+# ---------------------------------------------------------------- hosting / edge
+def doh(name, rtype):
+    hit, f = cache_get("doh", f"{name}/{rtype}", 86400)
+    if hit is not None:
+        return hit
+    st, b = http("https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode({"name": name, "type": rtype}), timeout=15, headers={"accept": "application/dns-json"})
+    if st != 200:
+        return []
+    ans = json.loads(b).get("Answer") or []
+    cache_put(f, ans)
+    return ans
+
+def asn(ip):
+    p = ip.split(".")
+    if len(p) != 4: return None
+    ans = doh(".".join(reversed(p)) + ".origin.asn.cymru.com", "TXT")
+    return int(ans[0]["data"].strip('"').split("|")[0].split()[0]) if ans else None
+
+EDGE_CNAME = [("google", r"googlehosted\.com|ghs\.google|\.web\.app$|firebaseapp\.com|\.run\.app$|appspot\.com|googleusercontent|\.goog$|storage\.googleapis"),
+              ("cloudflare", r"cloudflare|cdn\.cloudflare\.net"), ("akamai", r"edgekey|edgesuite|akamai|akadns"),
+              ("cloudfront", r"cloudfront\.net"), ("datadome", r"datadome"), ("imperva", r"incapdns|imperva"), ("shopify", r"myshopify|shops\.myshopify")]
+EDGE_ASN = {15169: "google?", 396982: "google?", 13335: "cloudflare", 20940: "akamai", 16625: "akamai", 19551: "imperva", 54113: "fastly"}
+
+# Google front-end / global load balancer ranges (VM-only ranges like 35.x stay "google?")
+GFE_IP = re.compile(r"^(142\.25[01]\.|172\.217\.|172\.253\.|216\.58\.|216\.239\.|74\.125\.|108\.177\.|209\.85\.|64\.233\.|34\.(36|37|49|54|8\d|9\d|1[01]\d|12[0-7])\.)")
+
+def edge_of(host):
+    ans = doh(host, "A") + doh(host, "CNAME")
+    names = " ".join(a["data"] for a in ans if a.get("type") == 5)
+    for lab, rx in EDGE_CNAME:
+        if re.search(rx, names, re.I):
+            return lab, f"CNAME {names.split()[0] if names else ''}"
+    for a in ans:
+        if a.get("type") == 1:
+            n = asn(a["data"])
+            if n in (15169, 396982) and GFE_IP.match(a["data"]):
+                return "google", f"GFE/GCLB range {a['data']}"
+            if n in EDGE_ASN:
+                return EDGE_ASN[n], f"AS{n} {a['data']}"
+    return ("none", "") if ans else ("nxdomain", "")
+
+def hosting(c, roots):
+    pri = re.compile(r"app|api|login|console|dashboard|portal|manage|account|my|admin|web|sso|auth|id\.", re.I)
+    cons = [h for h in c["in"] if not h.startswith("*.") and reg_domain(h) not in THIRD_PARTY]
+    cons = sorted(cons, key=lambda h: (not pri.match(h), h))[:6]
+    hosts = cons + [r for r in roots[:1] if r not in cons] + (["www." + roots[0]] if roots and not cons else [])
+    seen = {}
+    for h in hosts[:7]:
+        seen[h] = edge_of(h)
+    return seen
+
+# ---------------------------------------------------------------- platform limits
+def h1_signal(handle):
+    hit, f = cache_get("h1sig", handle, 86400)
+    if hit is not None:
+        return hit
+    q = json.dumps({"query": '{ team(handle:"%s"){ submission_state offers_bounties state signal_requirements_setting{ target_signal } } }' % handle.replace('"', "")})
+    p = subprocess.run(["docker", "exec", "bb-toolbox", "curl", "-s", "-m", "30", "-X", "POST", "https://hackerone.com/graphql", "-H", "content-type: application/json", "-d", q],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        t = json.loads(p.stdout)["data"]["team"]
+    except Exception:
+        return None
+    if t is None:
+        return {"missing": True}
+    r = {"state": t.get("submission_state"), "bounty": t.get("offers_bounties"), "signal": (t.get("signal_requirements_setting") or {}).get("target_signal")}
+    cache_put(f, r)
+    return r
+
+def platform_gate(c, dup):
+    """-> (fails, warns, notes, info)"""
+    fails, warns, notes = [], [], []
+    plat, h, r = c["plat"], c["handle"], c["ranked"]
+    if r.get("blocked"):
+        (fails if "paus" in r["blocked"].lower() or "closed" in r["blocked"].lower() else warns).append(f"G1 {r['blocked']}")
+    if plat == "h1":
+        s = h1_signal(h)
+        if s is None:
+            notes.append("H1 signal: lookup failed")
+        elif s.get("missing"):
+            warns.append("G1 H1 team not found (private/renamed?)")
+        else:
+            if s["state"] not in (None, "open"): fails.append(f"G1 H1 submission_state={s['state']}")
+            if s["bounty"] is False: fails.append("G1 H1 offers no bounty")
+            sig = s.get("signal") or 0
+            trials = int(ARGS.h1_trials)
+            if trials <= 0: fails.append(f"G1 H1 no trial reports (Signal {sig:g}; 0.0 programs may refuse too)")
+            elif sig >= 1: warns.append(f"G1 H1 Signal >= {sig:g} (we have {trials} trial reports)")
+            else: notes.append("H1 target_signal 0.0 (not reliable: some programs refuse anyway)")
+    elif plat == "ywh":
+        p = DC.ywh_program(h)
+        if p:
+            cost = p.get("report_submission_cost") or 0
+            if p.get("disabled") or p.get("archived"): fails.append("G1 YWH program disabled/archived")
+            elif p.get("bounty") is False: fails.append("G1 YWH no bounty")
+            if cost > int(ARGS.ywh_credits): fails.append(f"G1 YWH report costs {cost} credits, we have {ARGS.ywh_credits}")
+            elif cost >= 4: warns.append(f"G1 YWH report costs {cost} credits (of {ARGS.ywh_credits})")
+            else: notes.append(f"YWH cost {cost} credits")
+        else:
+            warns.append("G1 YWH program not found")
+    elif plat == "bc":
+        notes.append("Bugcrowd queue state unknown offline" if not r else "Bugcrowd queue ok")
+    if dup and dup.get("per_day") is not None:
+        lab = dup["label"]
+        (warns if lab == "HOT" else notes).append(f"dup pressure {lab} {dup['per_day']:.2f}/day ({dup['note']})")
+    return fails, warns, notes
+
+# ---------------------------------------------------------------- scoring
+def score(c):
+    roots = sorted({reg_domain(h.lstrip("*.")) for h in c["in"] if h}, key=lambda r: -sum(1 for h in c["in"] if reg_domain(h.lstrip("*.")) == r))
+    roots = [r for r in roots if r not in THIRD_PARTY and r not in ("amazonaws.com", "github.io", "herokuapp.com", "azurewebsites.net")]
+    res = {"key": c["key"], "plat": c["plat"], "name": c["name"], "roots": roots[:2], "fails": [], "warns": [], "unk": [], "notes": [], "pts": 50}
+    F, W, U, N = res["fails"], res["warns"], res["unk"], res["notes"]
+    if not c["in"]:
+        U.append("G4 no web host in scope list")
+        res["pts"] -= 10
+    elif not any(re.match(r"(\*\.)?(app|api|my|login|console|dashboard|portal|manage|account|web|admin|studio|cloud|platform|hub)", h) or h.startswith("*.") for h in c["in"]):
+        W.append("G4 no app/api-style host in scope (marketing hosts only?)"); res["pts"] -= 10
+    if roots and not ARGS.no_network:
+        sg = signup_gate(c, roots)
+        state, note = sg["g2"]
+        res["snap"] = sg["snap"]
+        if state == "PASS": N.append("G2 " + note); res["pts"] += 20
+        elif state == "FAIL": F.append("G2 " + note); res["pts"] -= 60
+        elif state == "WARN": W.append("G2 " + note); res["pts"] -= 10
+        else: U.append("G2 " + note); res["pts"] -= 5
+        s = sg["sig"]
+        res["sig"] = s
+        free = "free" in s
+        if "kyc" in s: F.append(f"G2 KYC/KYB wording: \"{s['kyc']}\""); res["pts"] -= 40
+        if "sales_only" in s and not free: F.append(f"G2 sales-only trial: \"{s['sales_only']}\""); res["pts"] -= 40
+        if free: res["pts"] += 10; N.append(f"free/trial: \"{s['free']}\"")
+        elif "sales_only" not in s and sg["snap"]: U.append("G2/G3 no free tier seen on pricing page")
+        if "card" in s and "no_card" not in s: W.append(f"G2 card: \"{s['card']}\""); res["pts"] -= 10
+        if free and "roles" in s: res["pts"] += 10; N.append(f"G3 roles/seats text: \"{s['roles']}\"")
+        elif sg["snap"]: U.append("G3 roles/second user not confirmed"); res["pts"] -= 5
+        if "sso" in s: N.append("SSO/SAML/SCIM mentioned")
+        edges = hosting(c, roots)
+        res["edges"] = edges
+        labs = {l for l, _ in edges.values()}
+        if "google" in labs:
+            F.append("G-edge Google front end (GFE blocks our VPN exit): " + ", ".join(f"{h}={n}" for h, (l, n) in edges.items() if l == "google")); res["pts"] -= 60
+        elif "google?" in labs:
+            W.append("G-edge Google ASN (GFE 403 risk): " + ", ".join(h for h, (l, _) in edges.items() if l == "google?")); res["pts"] -= 15
+        for l, pts in (("cloudflare", 10), ("cloudfront", 10), ("akamai", 20), ("datadome", 30), ("imperva", 20)):
+            if l in labs:
+                W.append(f"G-edge {l} bot wall / IP-reputation block risk (egress: park, home-direct on the user's yes, or allowlist request if the policy invites it; never residential proxy) on " + ", ".join(h for h, (x, _) in edges.items() if x == l)); res["pts"] -= pts
+    elif not roots:
+        U.append("G2 no registrable root domain in scope")
+    dup = None
+    if c["plat"] in ("h1", "ywh", "bc") and not ARGS.no_network:
+        try: dup = DC.pressure(c["plat"], c["handle"])
+        except Exception as e: N.append(f"dup pressure failed: {e}")
+    res["dup"] = dup
+    f2, w2, n2 = platform_gate(c, dup)
+    F += f2; W += w2; N += n2
+    res["pts"] -= 60 * len(f2) + 5 * len(w2)
+    if dup and dup.get("label") == "COLD": res["pts"] += 5
+    if c["ranked"]: res["pts"] += min(20, int(c["ranked"].get("score", 0) / 10))
+    res["verdict"] = "DROP" if F else ("HUNT" if (res.get("snap") and not W and not U) or (res.get("snap") and not F and len(W) + len(U) <= 1 and any(n.startswith("G2 ") for n in N)) else "CHECK")
+    res["pts"] = max(0, min(100, res["pts"]))
+    return res
+
+ORDER = {"HUNT": 0, "CHECK": 1, "DROP": 2}
+def table(rs):
+    rs = sorted(rs, key=lambda r: (ORDER[r["verdict"]], -r["pts"], r["key"]))
+    L = [f"# gate-score {TODAY}", "", f"{len(rs)} candidates. Offline only (Wayback, DoH, platform APIs); verdicts are on paper, the 15-min live gate stays. "
+         f"YWH credits {ARGS.ywh_credits}, H1 trial reports {ARGS.h1_trials}.", "",
+         "| # | program | verdict | score | first fail / settle live | edge (egress risk) | dup pressure |", "|---|---|---|---|---|---|---|"]
+    for i, r in enumerate(rs, 1):
+        first = (r["fails"] or r["warns"] or r["unk"] or ["-"])[0]
+        edge = ",".join(sorted({l for l, _ in (r.get("edges") or {}).values() if l not in ("none", "nxdomain")})) or "-"
+        d = r.get("dup") or {}
+        dp = f"{d['label']} {d['per_day']:.2f}/d" if d.get("per_day") is not None else "?"
+        L.append(f"| {i} | {r['key']} | **{r['verdict']}** | {r['pts']} | {first[:90]} | {edge} | {dp} |")
+    L += ["", "## Evidence", ""]
+    for r in rs:
+        L.append(f"### {r['key']} - {r['verdict']} ({r['pts']})  roots: {', '.join(r['roots']) or '-'}  snapshot: {r.get('snap') or '-'}")
+        for k, lab in (("fails", "FAIL"), ("warns", "WARN"), ("unk", "UNK"), ("notes", "ok")):
+            for x in r[k]:
+                L.append(f"- {lab}: {x}")
+        L.append("")
+    return "\n".join(L)
+
+# ---------------------------------------------------------------- calibration
+def calibrate(rs, gold_path):
+    gold = {}
+    for line in pathlib.Path(gold_path).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            p = line.split("\t")
+            gold[p[0]] = {"label": p[1], "cls": p[2], "paper": p[3] == "Y", "note": p[4] if len(p) > 4 else ""}
+    by = {r["key"]: r for r in rs}
+    rows = [(k, g, by[k]) for k, g in gold.items() if k in by]
+    drop = [(k, g, r) for k, g, r in rows if g["label"] == "DROP"]
+    hunt = [(k, g, r) for k, g, r in rows if g["label"] == "HUNT"]
+    paper = [x for x in drop if x[1]["paper"]]
+    pct = lambda a, b: f"{a}/{b} = {100 * a // b if b else 0}%"
+    strict = sum(1 for _, _, r in drop if r["verdict"] == "DROP")
+    soft = sum(1 for _, _, r in drop if r["verdict"] != "HUNT")
+    pstrict = sum(1 for _, _, r in paper if r["verdict"] == "DROP")
+    psoft = sum(1 for _, _, r in paper if r["verdict"] != "HUNT")
+    fdrop = [k for k, _, r in hunt if r["verdict"] == "DROP"]
+    L = ["## Calibration vs gold set", "",
+         f"Gold: {len(rows)} engagements ({len(drop)} parked at gate, {len(hunt)} hunted); {len(paper)} of the parked ones were visible on paper (class edge/signup-host/scope/credits/signal/kyc/paused/pricing).", "",
+         f"- DROP recall, all parked: DROP verdict {pct(strict, len(drop))}; DROP or CHECK (kept off HUNT) {pct(soft, len(drop))}",
+         f"- DROP recall, paper-detectable classes: DROP {pct(pstrict, len(paper))}; DROP or CHECK {pct(psoft, len(paper))}",
+         f"- False DROP on hunted programs: {pct(len(fdrop), len(hunt))}" + (f" ({', '.join(fdrop)})" if fdrop else ""),
+         f"- Hunted programs that scored HUNT: {pct(sum(1 for _, _, r in hunt if r['verdict'] == 'HUNT'), len(hunt))}; CHECK: {pct(sum(1 for _, _, r in hunt if r['verdict'] == 'CHECK'), len(hunt))}",
+         "", "| program | gold | class | paper | verdict | pts | reason |", "|---|---|---|---|---|---|---|"]
+    for k, g, r in sorted(rows, key=lambda x: (x[1]["label"], x[0])):
+        ok = (g["label"] == "DROP" and r["verdict"] != "HUNT") or (g["label"] == "HUNT" and r["verdict"] != "DROP")
+        why = (r["fails"] or r["warns"] or r["unk"] or ["-"])[0][:70]
+        L.append(f"| {k} | {g['label']} | {g['cls']} | {'Y' if g['paper'] else '-'} | {r['verdict']}{'' if ok else ' (!)'} | {r['pts']} | {why} |")
+    return "\n".join(L)
+
+# ---------------------------------------------------------------- main
+def main():
+    global ARGS, DC
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog="\n".join(__doc__.split("\n")[1:]))
+    ap.add_argument("--engagement", nargs="+", metavar="SLUG", help="engagement slugs under engagements/")
+    ap.add_argument("--all-engagements", action="store_true", help="every engagement that has a scope.yaml (except selftest-echo)")
+    ap.add_argument("--ranked", nargs="?", const="", metavar="FILE", help="programwatch ranked.json (default: newest)")
+    ap.add_argument("--top", type=int, default=30, help="with --ranked: first N candidates")
+    ap.add_argument("--program", metavar="PLAT:HANDLE", help="ad-hoc candidate, with --host/--oos")
+    ap.add_argument("--host", action="append", default=[], help="in-scope host, '*.x.com' allowed (repeatable)")
+    ap.add_argument("--oos", action="append", default=[], help="out-of-scope host (repeatable)")
+    ap.add_argument("--calibrate", metavar="GOLD_TSV", help="compare verdicts with a gold set (notes/gate-score-gold.tsv)")
+    ap.add_argument("--ywh-credits", default=os.environ.get("LEASHED_YWH_CREDITS", "8"))
+    ap.add_argument("--h1-trials", default=os.environ.get("LEASHED_H1_TRIALS", "0"))
+    ap.add_argument("--no-network", action="store_true", help="scope-only scoring from cache-free data (no Wayback/DNS/platform calls)")
+    ap.add_argument("--refresh", action="store_true", help="ignore caches")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--out", default=str(ROOT / f"notes/gate-score-{TODAY}.md"), help="markdown output, '-' = stdout only")
+    ARGS = ap.parse_args()
+    ld = importlib.machinery.SourceFileLoader("dupcheck", str(ROOT / "tools/dupcheck"))
+    DC = importlib.util.module_from_spec(importlib.util.spec_from_loader("dupcheck", ld)); ld.exec_module(DC)
+
+    cands = []
+    if ARGS.all_engagements:
+        for d in sorted((ROOT / "engagements").iterdir()):
+            if d.is_dir() and d.name != "selftest-echo" and (c := cand_from_engagement(d.name)):
+                cands.append(c)
+    for s in ARGS.engagement or []:
+        c = cand_from_engagement(s)
+        if c: cands.append(c)
+        else: print(f"skip {s}: no scope.yaml", file=sys.stderr)
+    if ARGS.ranked is not None:
+        f = ARGS.ranked or sorted(WATCH.glob("*/ranked.json"))[-1]
+        cands += cands_from_ranked(f, ARGS.top)
+    if ARGS.program:
+        pl, h = ARGS.program.split(":", 1)
+        cands.append({"key": ARGS.program.replace(":", "-"), "name": h, "plat": PLAT.get(pl, pl), "handle": h, "in": ARGS.host, "oos": ARGS.oos, "ranked": {}})
+    if not cands:
+        ap.error("no candidates: use --engagement, --all-engagements, --ranked or --program")
+    with cf.ThreadPoolExecutor(ARGS.workers) as ex:
+        rs = list(ex.map(lambda c: score_safe(c), cands))
+    text = table(rs)
+    if ARGS.calibrate:
+        text = calibrate(rs, ARGS.calibrate) + "\n\n" + text
+    print(text)
+    if ARGS.out != "-":
+        pathlib.Path(ARGS.out).write_text(text + "\n")
+        print(f"\n-> {ARGS.out}", file=sys.stderr)
+
+def score_safe(c):
+    try:
+        return score(c)
+    except Exception as e:
+        return {"key": c["key"], "plat": c["plat"], "name": c["name"], "roots": [], "fails": [], "warns": [], "unk": [f"scorer error: {e}"], "notes": [], "pts": 0, "verdict": "CHECK"}
+
+if __name__ == "__main__":
+    main()

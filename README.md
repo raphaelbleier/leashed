@@ -11,6 +11,21 @@ submission.
 
 ![Architecture](assets/architecture.svg)
 
+## Contents
+
+| part | what it is | where |
+|---|---|---|
+| guards | scope-enforcing proxy, raw TCP gate, three agent hooks | `tools/enforcer`, `tools/hooks` |
+| evidence and findings | finding linter, evidence pin and verify, local dashboard | `tools/finding-lint`, `tools/evidence-*`, `tools/dash` |
+| analysis tools | authorisation diffing across accounts, passive access matrix, coverage gaps, JavaScript bundle watch, GraphQL schema recovery, OpenAPI from the request log | [docs/tools.md](docs/tools.md) |
+| target selection | feasibility score, duplicate check, new-program radar, submission queue | [docs/tools.md](docs/tools.md) |
+| skills | 23 method texts for the agent: one per vulnerability class (IDOR, OAuth, SSRF, XSS, race conditions, GraphQL and others), plus triage, evidence and report writing | [docs/skills.md](docs/skills.md) |
+| third-party skills | four Trail of Bits skills for source review, kept under their own licence | `third_party/trailofbits-skills` |
+| rules | the operating rulebook the agent works under | [docs/operating-rules.md](docs/operating-rules.md) |
+
+The skills tell the agent how to look for a class of bug. The guards decide what it is allowed to send. The second
+part is what this repository is about, and it is the part that does not depend on the agent following instructions.
+
 ## Guards
 
 | guard | mechanism | layer | strength | file |
@@ -114,5 +129,6 @@ If you use Leashed in research, cite it as in [CITATION.cff](CITATION.cff).
 
 ## Licence
 
-Apache License 2.0, see [LICENSE](LICENSE). Copyright 2026 Raphael Bleier. Third-party material and credits are in
-[NOTICE](NOTICE).
+Apache License 2.0, see [LICENSE](LICENSE). Copyright 2026 Raphael Bleier. Thirteen skills are adapted from
+Claude-BugHunter under CC BY 4.0, and the directories under `third_party/trailofbits-skills` are CC BY-SA 4.0.
+Credits and details are in [NOTICE](NOTICE).

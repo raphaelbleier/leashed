@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""program-watch: poll bug bounty programs, diff against the last run, rank what is new.
+
+Sources (platform APIs and public data only, no target traffic):
+  - bbscope poll h1 / it (/ bc --public-only with --bbscope-bc) -> scope snapshots (tokens from secrets/platform-tokens.env)
+  - HackerOne + Intigriti researcher list APIs -> launch date, bounty, policy text, max bounty
+  - github.com/arkadiyt/bounty-targets-data    -> cross-check, and scope for YesWeHack / fallback
+Writes snapshots + state.json under ${LEASHED_DATA:-./data}/programwatch/ and a ranked
+notes/new-programs.md. It only LISTS. It never creates or activates an engagement.
+"""
+import argparse, base64, concurrent.futures as cf, datetime as dt, fcntl, hashlib, json, math, os
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+import pathlib, re, subprocess, sys, time, urllib.error, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DATA = pathlib.Path(LEASHED_DATA)
+WATCH = DATA / "programwatch"
+BTD = DATA / "bounty-targets-data"
+BBSCOPE = DATA / "bin/bbscope"
+TOKENS = ROOT / "secrets/platform-tokens.env"
+OUT = ROOT / "notes/new-programs.md"
+PLATS = ("h1", "it", "bc", "ywh")
+NOW = dt.datetime.now(dt.timezone.utc)
+
+# ---------------------------------------------------------------- helpers
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+def load_env(path):
+    env = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+def http_json(url, headers, retries=6):
+    for i in range(retries):
+        req = urllib.request.Request(url, headers={**headers, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            body = e.read()[:200]
+            if e.code in (429, 503) or b"throttled" in body:
+                m = re.search(rb"(\d+) seconds", body)
+                time.sleep(int(m.group(1)) + 2 if m else 10 * (i + 1))
+                continue
+            raise RuntimeError(f"HTTP {e.code} for {url.split('?')[0]}")
+    raise RuntimeError(f"throttled too long: {url.split('?')[0]}")
+
+def parse_dt(s):
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+SLD = {"co", "com", "org", "net", "gov", "ac", "edu"}
+GENERIC = {"github.com", "gitlab.com", "google.com", "apple.com", "amazonaws.com", "play.google.com",
+           "hackerone.com", "bugcrowd.com", "intigriti.com", "yeswehack.com", "microsoft.com",
+           "cloudflare.com", "herokuapp.com", "azurewebsites.net", "npmjs.com", "pypi.org",
+           "docker.com", "vercel.app", "netlify.app", "wordpress.org", "t.me", "twitter.com",
+           "facebook.com", "linkedin.com", "youtube.com", "example.com"}
+
+def root_domain(t):
+    m = re.match(r"^(?:[a-z][a-z0-9+.-]*://)?(?:[^/@]*@)?([a-z0-9*_.-]+\.[a-z]{2,})(?::\d+)?(?:[/?#]|$)", t.strip().lower())
+    if not m:
+        return None
+    p = m.group(1).split(".")
+    if len(p) >= 3 and p[-2] in SLD and len(p[-1]) == 2:
+        return ".".join(p[-3:])
+    return ".".join(p[-2:])
+
+def handle_of(plat, url):
+    url = url.strip().rstrip("/")
+    if plat == "it":
+        m = re.search(r"/programs/([^/]+)/([^/]+)", url)
+        return m.group(2) if m else None
+    return url.rsplit("/", 1)[-1] or None
+
+# ---------------------------------------------------------------- sources
+def bbscope_poll(plat, env, out):
+    """Run bbscope for one platform into out. Returns list of (target, category, url) or None."""
+    cmd = [str(BBSCOPE), "poll", plat, "-o", "tcu", "-d", "\t"]
+    if plat == "h1":
+        if not (env.get("H1_API_USER") and env.get("H1_API_TOKEN")):
+            return None
+        cmd += ["-u", env["H1_API_USER"], "-t", env["H1_API_TOKEN"]]
+    elif plat == "it":
+        if not env.get("INTIGRITI_TOKEN"):
+            return None
+        cmd += ["-t", env["INTIGRITI_TOKEN"]]
+    elif plat == "bc":
+        cmd += ["--public-only"]
+    else:
+        return None  # ywh: no token in platform-tokens.env, bounty-targets-data covers it
+    log(f"bbscope {plat}: polling (slow, H1 takes ~10 min)")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=2400)
+    if r.returncode != 0 or not r.stdout.strip():
+        log(f"bbscope {plat}: failed rc={r.returncode} {r.stderr.strip()[-200:].replace(env.get('H1_API_TOKEN','~~~'), '***')}")
+        return None
+    out.write_text(r.stdout)
+    rows = []
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if len(f) >= 3 and f[-1].startswith("http"):
+            rows.append((f[0].strip(), f[1].strip(), f[-1].strip()))
+    return rows
+
+def btd_update():
+    if (BTD / ".git").is_dir():
+        r = subprocess.run(["git", "-C", str(BTD), "pull", "--ff-only", "-q"], capture_output=True, text=True)
+        if r.returncode:
+            log("bounty-targets-data pull failed:", r.stderr.strip()[:200])
+    else:
+        r = subprocess.run(["git", "clone", "-q", "--depth", "1",
+                            "https://github.com/arkadiyt/bounty-targets-data.git", str(BTD)],
+                           capture_output=True, text=True)
+        if r.returncode:
+            log("bounty-targets-data clone failed:", r.stderr.strip()[:200])
+            return False
+    return (BTD / "data/hackerone_data.json").exists()
+
+def btd_load(plat):
+    name = {"h1": "hackerone", "it": "intigriti", "bc": "bugcrowd", "ywh": "yeswehack"}[plat]
+    p = BTD / f"data/{name}_data.json"
+    return json.load(open(p)) if p.exists() else []
+
+def h1_api(env):
+    if not env.get("H1_API_TOKEN"):
+        return {}
+    auth = base64.b64encode(f"{env['H1_API_USER']}:{env['H1_API_TOKEN']}".encode()).decode()
+    url, res = "https://api.hackerone.com/v1/hackers/programs?page%5Bsize%5D=100", {}
+    while url:
+        d = http_json(url, {"Authorization": "Basic " + auth})
+        for e in d["data"]:
+            res[e["attributes"]["handle"]] = e["attributes"]
+        url = d.get("links", {}).get("next")
+    return res
+
+def it_api(env):
+    if not env.get("INTIGRITI_TOKEN"):
+        return {}
+    res, off = {}, 0
+    while True:
+        d = http_json(f"https://api.intigriti.com/external/researcher/v1/programs?limit=100&offset={off}",
+                      {"Authorization": "Bearer " + env["INTIGRITI_TOKEN"]})
+        for r in d["records"]:
+            res[r["handle"]] = r
+        off += 100
+        if off >= d.get("maxCount", 0) or not d["records"]:
+            return res
+
+def it_detail(env, pid):
+    try:
+        return http_json(f"https://api.intigriti.com/external/researcher/v1/programs/{pid}",
+                         {"Authorization": "Bearer " + env["INTIGRITI_TOKEN"]})
+    except Exception as e:
+        log("intigriti detail failed:", e)
+        return {}
+
+# ---------------------------------------------------------------- engagements
+def engaged():
+    slugs, doms = set(), {}
+    for d in sorted((ROOT / "engagements").iterdir()):
+        sc = d / "scope.yaml"
+        if not d.is_dir() or not sc.exists():
+            continue
+        slugs.add(d.name.lower())
+        for m in re.finditer(r'^\s*-\s*"?([^"\s#]+)"?', sc.read_text().split("out_of_scope")[0], re.M):
+            rd = root_domain(m.group(1))
+            if rd and rd not in GENERIC:
+                doms.setdefault(rd, d.name)
+    return slugs, doms
+
+def engaged_match(rec, slugs, doms):
+    prefix = {"h1": ("h1-", "hp-"), "it": ("intigriti-",), "bc": ("bc-",), "ywh": ("ywh-",)}[rec["plat"]]
+    h = re.sub(r"[^a-z0-9]", "", rec["handle"].lower())
+    for s in slugs:
+        if not s.startswith(prefix):
+            continue
+        e = re.sub(r"[^a-z0-9]", "", s.split("-", 1)[1])
+        if e in (h, h[:40]) or (len(e) >= 5 and h.startswith(e)):  # bc-acme ~ acme-mbb-og-public
+            return s
+    for t in rec["targets"]:
+        rd = root_domain(t[0])
+        if rd and rd in doms:
+            return f"{doms[rd]} (domain {rd})"
+    return None
+
+# ---------------------------------------------------------------- scoring
+BAN_WORDS = re.compile(r"automat|scanner|scanning|fuzz|brute", re.I)
+NEG_WORDS = re.compile(r"\bnot\b|\bno\b|prohibit|forbid|disallow|don'?t|never|refrain|banned|ineligible|❌", re.I)
+LIMIT_WORDS = re.compile(r"rate.?limit|requests? per|req/?s|\brps\b|throttl|per second|max(imum)? of \d", re.I)
+SAAS_HOST = re.compile(r"^(\*\.)?(app|api|dashboard|console|portal|admin|my|cloud|platform|studio|account)s?[.-]", re.I)
+WEB_CAT = {"wildcard", "url", "website", "web", "api", "other", "web-application", "api-application", "webapp"}
+
+AI_WORDS = re.compile(r"\bAI\b|A\.I\.|LLM|ChatGPT|GPT|artificial intelligence|machine.generated|AI.generated", re.I)
+# selection signals 
+ROLE_KW = re.compile(r"\broles?\b|permissions?|\bmembers?\b|invit\w*|\bviewer\b|\bguest\b|custom roles?|\brbac\b|"
+                     r"workspaces?|multi-?tenan\w*|\btenants?\b|\bteams?\b|organi[sz]ations?", re.I)
+FREE_KW = re.compile(r"free (plan|tier|account|trial|version)|\btrial\b|sandbox|self-?sign.?up|sign up for (a|an) (free )?account", re.I)
+OSS_KW = re.compile(r"self-?hosted|open[- ]source (project|product|software|edition|version|repositor)|(source code|repositor(y|ies)) (is|are) (publicly )?available", re.I)
+AIFEAT_KW = re.compile(r"\bAI[- ](assistant|agent|feature|chat|model|search|copilot|powered)s?\b|\bLLMs?\b|\bMCP\b|copilot|\bRAG\b|"
+                       r"generative AI|\bGenAI\b|chatbot|prompt injection|(^|[^-\w])agents? (platform|builder|feature)", re.I)
+SSO_KW = re.compile(r"\bsso\b|\bsaml\b|\bscim\b|single sign.on", re.I)
+CHANGELOG_KW = re.compile(r"changelog|release notes|what'?s new", re.I)
+FRICTION = {"KYC": r"\bkyc\b|identity verification|verify your identity", "phone/SMS": r"phone (number )?verification|\bsms\b",
+            "business email": r"(business|corporate|work|company) e-?mail", "sales/demo": r"contact (our )?sales|book a demo|request a demo",
+            "credit card": r"credit card", "invite only": r"invite[- ]only|by invitation"}
+# Named-program lists live in a JSON config (see tools/program-filters.example.json), not in the code:
+# LEASHED_PROGRAM_FILTERS=path, else tools/program-filters.json if it exists, else the example file.
+def _filters():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for p in (os.environ.get("LEASHED_PROGRAM_FILTERS"), os.path.join(here, "program-filters.json"), os.path.join(here, "program-filters.example.json")):
+        if p and os.path.exists(p):
+            return json.load(open(p))
+    return {}
+_F = _filters()
+ALIAS_REJECTED = set(_F.get("alias_rejected", []))  # programs that rejected our platform aliases before
+# categories dropped unless --include names them
+BIGTECH = re.compile(r"^(" + "|".join(_F.get("bigtech", ["(?!)"])) + r")$", re.I)
+CRYPTO = re.compile(r"crypto|\bcoin|coin\b|wallet|blockchain|\bdefi\b|web3|bitcoin|\bbtc\b|\beth\b|\bnft|staking|\bdex\b|"
+                    r"exchange|\bswap|casino|betting|gambl" + "".join("|" + n for n in _F.get("crypto_names", [])), re.I)
+
+def automation_flag(text):
+    if not text:
+        return "unknown", None
+    for line in re.split(r"\n+|(?<=[.!?])\s+", text):
+        if BAN_WORDS.search(line) and NEG_WORDS.search(line) and not LIMIT_WORDS.search(line) and len(line) < 400:
+            return "ban?", line.strip()[:160]
+    return "none-found", None
+
+def ai_ban_flag(text):
+    for line in re.split(r"\n+|(?<=[.!?])\s+", text or ""):
+        if AI_WORDS.search(line) and NEG_WORDS.search(line) and re.search(r"report|submi|writ|generat", line, re.I) and len(line) < 400:
+            return line.strip()[:160]
+    return None
+
+DROP_CATS = ("crypto", "bigtech", "wildcard-recon", "atlassian-marketplace")
+
+def drop_reason(rec):
+    """Category dropped by the filter config. None = keep."""
+    tg = rec["targets"]
+    hosts = [re.sub(r"^[a-z]+://", "", t[0].lower()).split("/")[0] for t in tg]
+    if tg and sum("marketplace.atlassian.com" in t[0].lower() for t in tg) * 2 >= len(tg):
+        return "atlassian-marketplace"
+    if BIGTECH.match(re.split(r"[-_]", rec["handle"].lower())[0]) or BIGTECH.match(re.sub(r"\W.*", "", rec["name"].lower())):
+        return "bigtech"
+    if CRYPTO.search(f"{rec['name']} {rec['handle']} {rec.get('industry') or ''}") or \
+            sum(bool(CRYPTO.search(h)) for h in hosts) >= max(1, len(hosts) // 3):
+        return "crypto"
+    wild = [t for t in tg if t[0].startswith("*.") or t[1].lower() == "wildcard"]
+    if len(wild) >= 3 and not any(SAAS_HOST.match(h) and root_domain(h) not in GENERIC for h in hosts) and len(set(ROLE_KW.findall(rec.get("policy") or ""))) < 2:
+        return "wildcard-recon"
+    return None
+
+def score(rec):
+    s, why = 0, []
+    rec["sig"] = []
+    # freshness
+    ref = rec.get("launched") or (rec["first_seen"] if rec["new"] else None)
+    if ref:
+        days = (NOW - ref).days
+        pts = 30 if days <= 14 else 20 if days <= 30 else 8 if days <= 90 else 0
+        if pts:
+            s += pts; why.append(f"launched {days}d ago +{pts}")
+    if rec["new"]:
+        s += 10; why.append("new since last run +10")
+    if rec["added"]:
+        pts = min(20, 8 + len(rec["added"]) // 3)
+        s += pts; why.append(f"{len(rec['added'])} scope additions +{pts}")
+    # bounty
+    if rec["bounty"] is True:
+        s += 15; why.append("bounty +15")
+    elif rec["bounty"] is False:
+        s -= 30; why.append("no bounty -30")
+    mp = rec.get("max_payout")
+    if mp:
+        pts = 20 if mp >= 10000 else 15 if mp >= 5000 else 10 if mp >= 2000 else 5 if mp >= 500 else 0
+        if pts:
+            s += pts; why.append(f"max payout {mp} +{pts}")
+    if (rec.get("min_payout") or 0) >= 100:
+        s += 5; why.append(f"min bounty {rec['min_payout']} +5")
+    if rec.get("open_scope"):
+        s += 5; why.append("open scope +5")
+    # scope shape
+    tg = rec["targets"]
+    pol = rec.get("policy") or ""
+    text = pol + " " + " ".join(t[0] for t in tg)
+    hosts = [re.sub(r"^[a-z]+://", "", t[0].lower()).split("/")[0] for t in tg]
+    saas_hosts = sorted({h[:30] for h in hosts if SAAS_HOST.match(h) and root_domain(h) not in GENERIC})
+    roles = sorted({m.lower() for m in ROLE_KW.findall(pol)})
+    wild = [t for t in tg if t[0].startswith("*.") or t[1].lower() == "wildcard"]
+    web = [t for t in tg if t[1].lower() in WEB_CAT or t[0].startswith("*.") or re.match(r"^(https?://)?[a-z0-9*.-]+\.[a-z]{2,}", t[0].lower())]
+    if wild:
+        if saas_hosts or roles:
+            s += 5; why.append(f"{len(wild)} wildcard with app signals +5")
+        else:
+            s -= 15; why.append(f"{len(wild)} wildcard, no self-signup app signal -15")
+    if web:
+        pts = min(10, 2 + len(web) // 2)
+        s += pts; why.append(f"{len(web)} web targets +{pts}")
+    else:
+        s -= 15; why.append("no web targets -15")
+    # self-serve multi-role SaaS: the bucket that paid (33%)
+    if len(roles) >= 2:
+        s += 20; why.append(f"multi-role signals ({', '.join(roles[:5])}) +20")
+    elif roles or saas_hosts:
+        s += 10; why.append(f"SaaS signal ({', '.join((roles + saas_hosts)[:3])}) +10")
+    for rx, pts, label in ((FREE_KW, 10, "free/trial tier"), (OSS_KW, 10, "open source"), (AIFEAT_KW, 15, "AI/agent/MCP feature"),
+                           (SSO_KW, 5, "SSO/SAML/SCIM"), (CHANGELOG_KW, 5, "public changelog")):
+        m = rx.search(text)
+        if m:
+            s += pts; why.append(f"{label} ('{m.group(0)[:30]}') +{pts}")
+            rec["sig"].append(label)
+    if any(t[1].lower() in ("source_code", "source code") for t in tg) and "open source" not in rec["sig"]:
+        s += 10; why.append("source code asset +10"); rec["sig"].append("open source")
+    fr = [k for k, rx in FRICTION.items() if re.search(rx, pol, re.I)]
+    if fr:
+        pts = max(-30, -15 * len(fr))
+        s += pts; why.append(f"signup friction ({', '.join(fr)}) {pts}")
+        rec["sig"].append("friction:" + "/".join(fr))
+    if rec["handle"].lower() in ALIAS_REJECTED:
+        s -= 20; why.append("our alias rejected before -20")
+    # maturity and triage quality
+    if rec.get("launched"):
+        age = (NOW - rec["launched"]).days / 365
+        if age > 5:
+            s -= 10; why.append(f"program age {age:.0f}y (dup pressure) -10")
+        elif age < 1:
+            s += 10; why.append("program < 1y old +10")
+    for k in ("triage_active", "fast_payments"):
+        if rec.get(k):
+            s += 5; why.append(f"{k} +5")
+    re_pct = rec.get("response_efficiency")
+    if re_pct is not None and re_pct < 70:
+        s -= 10; why.append(f"response efficiency {re_pct}% -10")
+    # rules
+    if rec["automation"] == "ban?":
+        s -= 15; why.append("automation ban? -15")
+    if rec.get("ai_ban"):
+        s -= 10; why.append("AI-text ban? -10")
+    rec["saas"] = roles + saas_hosts
+    return s, why
+
+# ---------------------------------------------------------------- state
+def load_state(state_f):
+    """state.json, else the backup of the previous run. Loss of both is reported loudly (2026-11-18 bug:
+    state.json vanished overnight and the next run silently became a second baseline)."""
+    for f in (state_f, state_f.with_suffix(".prev.json")):
+        if f.exists():
+            try:
+                st = json.loads(f.read_text())
+                if f != state_f:
+                    log(f"WARNING: {state_f} missing or unreadable, using backup {f}")
+                return st
+            except Exception as e:
+                log(f"WARNING: cannot read {f}: {e}")
+    return {"programs": {}, "src": {}, "btd_seen": {}}
+
+def save_state(state_f, state):
+    """Atomic write; the previous state is kept as state.prev.json."""
+    tmp = state_f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    if state_f.exists():
+        os.replace(state_f, state_f.with_suffix(".prev.json"))
+    os.replace(tmp, state_f)
+
+def read_tsv(f):
+    rows = []
+    for l in f.read_text().splitlines():
+        x = [c.strip() for c in l.split("\t")]
+        if len(x) >= 3 and x[-1].startswith("http"):
+            rows.append((x[0], x[1], x[-1]))
+    return rows
+
+def reseed_from_snapshot(state, p, stamp):
+    """No state entries for platform p: rebuild them from the newest earlier snapshot, so this run diffs
+    against it instead of becoming another baseline."""
+    days = sorted((d for d in WATCH.iterdir() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name) and d.name < stamp), reverse=True)
+    for d in days:
+        for src, f in (("bbscope", d / f"{p}.tsv"), ("btd", d / f"btd-{p}.tsv")):
+            if not f.exists() or not f.stat().st_size:
+                continue
+            progs = {}
+            for t, _c, url in read_tsv(f):
+                h = handle_of(p, url)
+                if h:
+                    progs.setdefault(f"{p}:{h}", set()).add(t.lower())
+            for k, tg in progs.items():
+                state["programs"][k] = {"first_seen": f"{d.name}T00:00:00+00:00", "targets": sorted(tg), "name": k.split(":", 1)[1], "seed": True}
+            state["src"][p] = src
+            log(f"WARNING: no state for {p}; rebuilt {len(progs)} programs from snapshot {f}")
+            return True
+    return False
+
+def bc_queue_full():
+    """Bugcrowd allows one pending report for us: any open Bugcrowd row in notes/report-status.md blocks."""
+    f = ROOT / "notes/report-status.md"
+    if not f.exists():
+        return False
+    for l in f.read_text().splitlines():
+        c = [x.strip().lower() for x in l.split("|")]
+        if len(c) > 5 and c[1] == "bugcrowd" and c[4] in ("new", "nue", "triaged", "unresolved", "pending", "needs-info"):
+            return True
+    return False
+
+# ---------------------------------------------------------------- main
+def build(args):
+    env = load_env(TOKENS)
+    stamp = NOW.strftime("%Y-%m-%d")
+    snap = WATCH / stamp
+    snap.mkdir(parents=True, exist_ok=True)
+    state_f = pathlib.Path(args.state)
+    state = load_state(state_f)
+    plats = [p for p in PLATS if p in args.platforms]
+    for p in plats:
+        if not any(k.startswith(p + ":") for k in state["programs"]):
+            reseed_from_snapshot(state, p, stamp)
+
+    have_btd = btd_update() if not args.no_btd else (BTD / "data").exists()
+    btd = {p: btd_load(p) for p in plats} if have_btd else {p: [] for p in plats}
+
+    # scope rows per platform: {plat: (source, rows)}
+    scope = {}
+    todo = [p for p in plats if p in ("h1", "it") or (p == "bc" and args.bbscope_bc)]
+    if args.reuse_scope:
+        for p in todo:
+            f = snap / f"{p}.tsv"
+            if f.exists():
+                scope[p] = ("bbscope", read_tsv(f))
+    else:
+        with cf.ThreadPoolExecutor(3) as ex:
+            futs = {p: ex.submit(bbscope_poll, p, env, snap / f"{p}.tsv") for p in todo}
+        for p, f in futs.items():
+            try:
+                rows = f.result()
+            except Exception as e:
+                log(f"bbscope {p}: {e}")
+                rows = None
+            if rows:
+                scope[p] = ("bbscope", rows)
+    for p in plats:  # fallback / ywh: bounty-targets-data
+        if p not in scope:
+            rows = []
+            for e in btd[p]:
+                url, tg = {"h1": ("url", None), "bc": ("url", None), "it": ("url", None), "ywh": (None, None)}[p][0], e.get("targets", {}).get("in_scope", [])
+                purl = e["url"] if url else f"https://yeswehack.com/programs/{e['id']}"
+                for t in tg:
+                    name = t.get("asset_identifier") or t.get("target") or t.get("endpoint") or ""
+                    rows.append((name, (t.get("asset_type") or t.get("type") or "other"), purl))
+            scope[p] = ("btd", rows)
+            log(f"{p}: scope from bounty-targets-data ({len(rows)} targets)")
+            if rows:  # snapshot so a lost state.json can be rebuilt from it (reseed_from_snapshot)
+                (snap / f"btd-{p}.tsv").write_text("".join(f"{' '.join(t.split())}\t{c}\t{u}\n" for t, c, u in rows))
+
+    # metadata
+    h1m = h1_api(env) if "h1" in plats else {}
+    itm = it_api(env) if "it" in plats else {}
+    btd_idx = {}
+    for p in plats:
+        for e in btd[p]:
+            h = {"h1": e.get("handle"), "it": e.get("handle"), "ywh": e.get("id"),
+                 "bc": handle_of("bc", e.get("url", ""))}[p]
+            btd_idx[(p, h)] = e
+
+    progs = {}
+    for p in plats:
+        for t, c, url in scope[p][1]:
+            h = handle_of(p, url)
+            if not h:
+                continue
+            r = progs.setdefault(f"{p}:{h}", {"plat": p, "handle": h, "url": url, "targets": []})
+            r["targets"].append((t, c))
+    # programs known via metadata/BTD but without scope rows
+    for h in h1m:
+        progs.setdefault(f"h1:{h}", {"plat": "h1", "handle": h, "url": f"https://hackerone.com/{h}", "targets": []})
+
+    recs = []
+    for key, r in progs.items():
+        p, h = r["plat"], r["handle"]
+        b = btd_idx.get((p, h), {})
+        r.update(name=h, bounty=None, max_payout=None, min_payout=None, launched=None, policy=None, open_scope=False,
+                 state_ok=True, sources=[scope[p][0]] + (["btd"] if b else []), it_id=None, industry=None,
+                 triage_active=False, fast_payments=False, response_efficiency=None, managed=False)
+        if p == "h1":
+            a = h1m.get(h)
+            if a:
+                r.update(name=a["name"], bounty=a.get("offers_bounties"), launched=parse_dt(a.get("started_accepting_at")),
+                         policy=a.get("policy"), open_scope=bool(a.get("open_scope")),
+                         state_ok=a.get("submission_state") == "open", triage_active=bool(a.get("triage_active")),
+                         fast_payments=bool(a.get("fast_payments")))
+                r["sources"].append("h1-api")
+            elif b:
+                r.update(name=b["name"], bounty=b.get("offers_bounties"), state_ok=b.get("submission_state") == "open")
+            if b:
+                r["response_efficiency"] = b.get("response_efficiency_percentage")
+                r["state_ok"] = r["state_ok"] and b.get("submission_state", "open") == "open"
+        elif p == "it":
+            a = itm.get(h)
+            if a:
+                mx = (a.get("maxBounty") or {}).get("value") or 0
+                r.update(name=a["name"], bounty=mx > 0, max_payout=int(mx) or None, it_id=a["id"],
+                         min_payout=int((a.get("minBounty") or {}).get("value") or 0) or None, industry=a.get("industry"),
+                         state_ok=(a.get("status") or {}).get("value") == "Open")
+                r["sources"].append("it-api")
+            elif b:
+                mx = (b.get("max_bounty") or {}).get("value") or 0
+                r.update(name=b["name"], bounty=mx > 0, max_payout=int(mx) or None,
+                         state_ok=str(b.get("status", "open")).lower() == "open")
+        elif p == "bc" and b:
+            r.update(name=b["name"], bounty=(b.get("max_payout") or 0) > 0, max_payout=b.get("max_payout") or None,
+                     managed=bool(b.get("managed_by_bugcrowd")))
+        elif p == "ywh" and b:
+            r.update(name=b["name"], bounty=(b.get("max_bounty") or 0) > 0, max_payout=b.get("max_bounty") or None,
+                     min_payout=b.get("min_bounty") or None, state_ok=not b.get("disabled"))
+        if re.search(r"\bpaused\b|taking a break|suspended|on hold", r["name"], re.I):
+            r["state_ok"] = False
+        recs.append(r)
+
+    # diff against state
+    for r in recs:
+        key = f"{r['plat']}:{r['handle']}"
+        prev = state["programs"].get(key)
+        baseline = not any(k.startswith(r["plat"] + ":") for k in state["programs"])
+        r["baseline"] = baseline
+        cur = {t[0].lower() for t in r["targets"]}
+        same_src = state["src"].get(r["plat"]) == scope[r["plat"]][0]
+        r["new"] = prev is None and not baseline and same_src  # a source switch (bbscope<->btd) is not "new"
+        r["first_seen"] = parse_dt(prev["first_seen"]) if prev else NOW
+        r["seed"] = bool(prev.get("seed")) if prev else baseline  # first seen in a baseline run: date means nothing
+        r["added"] = sorted(cur - set(prev["targets"])) if prev and same_src else []
+        r["automation"], r["auto_line"] = automation_flag(r["policy"])
+        r["ai_ban"] = ai_ban_flag(r["policy"])
+
+    # bounty-targets-data cross-check
+    cross = {}
+    for p in plats:
+        mine = {r["handle"] for r in recs if r["plat"] == p and r["targets"]}
+        theirs = {k[1] for k in btd_idx if k[0] == p}
+        seen = set(state["btd_seen"].get(p, []))
+        cross[p] = {"only_bbscope": sorted(mine - theirs), "only_btd": sorted(theirs - mine),
+                    "btd_new": sorted(theirs - seen) if seen else []}
+        for h in cross[p]["btd_new"]:  # flag as new if bbscope source has not seen it before either
+            r = next((x for x in recs if x["plat"] == p and x["handle"] == h), None)
+            if r and not r["baseline"] and f"{p}:{h}" in state["programs"]:
+                pass
+    # Intigriti automation: fetch detail only for top candidates (below)
+
+    slugs, doms = engaged()
+    cand, skipped_engaged, paused, dropped = [], [], [], {}
+    bc_full = bc_queue_full()
+    for r in recs:
+        r["engaged"] = engaged_match(r, slugs, doms)
+        if r["engaged"]:
+            skipped_engaged.append(r); continue
+        if not r["state_ok"]:
+            paused.append(r); continue
+        d = drop_reason(r)
+        if d and d not in args.include:
+            dropped.setdefault(d, []).append(r); continue
+        r["blocked"] = "BC queue full" if r["plat"] == "bc" and bc_full else None
+        if args.only_changed and not (r["new"] or r["added"]):
+            continue
+        r["score"], r["why"] = score(r)
+        cand.append(r)
+    cand.sort(key=lambda x: -x["score"])
+    if "it" in plats and env.get("INTIGRITI_TOKEN"):
+        for r in [c for c in cand if c["plat"] == "it" and c["it_id"]][:10]:
+            d = it_detail(env, r["it_id"])
+            tr = ((d.get("rulesOfEngagement") or {}).get("content") or {}).get("testingRequirements") or {}
+            at = tr.get("automatedTooling")
+            r["automation"] = "ban?" if not at else "ok"
+            r["auto_line"] = "automatedTooling not permitted/unset" if not at else f"automatedTooling limit {at} rps"
+            r["score"], r["why"] = score(r)
+        cand.sort(key=lambda x: -x["score"])
+
+    # save state
+    for r in recs:
+        key = f"{r['plat']}:{r['handle']}"
+        old = state["programs"].get(key)
+        state["programs"][key] = {"first_seen": (old or {}).get("first_seen") or NOW.isoformat(),
+                                  "targets": sorted({t[0].lower() for t in r["targets"]}) or (old or {}).get("targets", []),
+                                  "name": r["name"], "seed": old.get("seed", r["baseline"]) if old else r["baseline"]}
+    for p in plats:
+        state["src"][p] = scope[p][0]
+        state["btd_seen"][p] = sorted({k[1] for k in btd_idx if k[0] == p})
+    state["last_run"] = NOW.isoformat()
+    if not args.dry_run:
+        save_state(state_f, state)
+        (snap / "ranked.json").write_text(json.dumps(
+            [{k: (v.isoformat() if isinstance(v, dt.datetime) else v) for k, v in c.items() if k not in ("policy", "targets")}
+             for c in cand], indent=1, default=str))
+    return cand, skipped_engaged, cross, scope, plats, paused, dropped
+
+def fmt_money(r):
+    if r["bounty"] is False:
+        return "no"
+    return f"yes ({r['max_payout']})" if r.get("max_payout") else ("yes" if r["bounty"] else "?")
+
+def render(cand, skipped, cross, scope, plats, paused, dropped, args):
+    changed = [c for c in cand if c["new"] or c["added"]]
+    baseline = [p for p in plats if any(c["baseline"] for c in cand if c["plat"] == p)]
+    L = [f"# New and changed programs (program-watch, {NOW:%Y-%m-%d %H:%M} UTC)", "",
+         "List only. Nothing here is activated; activate via `tools/bootstrap-engagement <platform> <handle>` after review.",
+         f"Sources: " + ", ".join(f"{p}={scope[p][0]}" for p in plats) + "; bounty-targets-data cross-check; H1/IT list APIs for launch date, bounty, policy.",
+         f"Not ranked: {len(skipped)} already covered by `engagements/` (slug or in-scope domain match); "
+         f"{len(paused)} paused/suspended/closed; dropped categories "
+         + (", ".join(f"{k} {len(v)}" for k, v in sorted(dropped.items())) or "none")
+         + " (show them with `--include " + ",".join(DROP_CATS) + "`).", ""]
+    if baseline:
+        L += [f"**Baseline run for {', '.join(baseline)}**: no previous snapshot, so nothing counts as new or changed there. "
+              "Freshness comes only from the H1 launch date; the ranking below is the best unengaged programs overall.", ""]
+    L += [f"## Ranked ({len(changed)} new or changed, top {args.top} of {len(cand)} shown)", "",
+          "| # | Score | Plat | Program | Launched / first seen | Bounty | Targets | Flags |", "|---|---|---|---|---|---|---|---|"]
+    show = changed if changed else cand
+    if changed and len(changed) < args.top:
+        show = changed + [c for c in cand if c not in changed][: args.top - len(changed)]
+    for i, c in enumerate(show[: args.top], 1):
+        ref = c["launched"] or (None if c["seed"] else c["first_seen"])
+        fl = []
+        if c["new"]: fl.append("NEW")
+        if c["added"]: fl.append(f"+{len(c['added'])} scope")
+        if c["automation"] == "ban?": fl.append("automation ban?")
+        elif c["automation"] == "unknown": fl.append("policy unchecked")
+        if c["saas"]: fl.append("SaaS")
+        fl += c["sig"]
+        if c.get("ai_ban"): fl.append("AI-text ban?")
+        if c.get("managed"): fl.append("BC-managed: full UI setup in report")
+        if c.get("blocked"): fl.append(f"**{c['blocked']}**")
+        L.append(f"| {i} | {c['score']} | {c['plat']} | [{c['name'].replace('|', '/')}]({c['url']}) `{c['handle']}` | "
+                 f"{ref:%Y-%m-%d} | {fmt_money(c)} | {len(c['targets'])} | {', '.join(fl)} |" if ref else
+                 f"| {i} | {c['score']} | {c['plat']} | [{c['name'].replace('|', '/')}]({c['url']}) `{c['handle']}` | ? | {fmt_money(c)} | {len(c['targets'])} | {', '.join(fl)} |")
+    L += ["", "## Why (top 15)", ""]
+    for c in show[:15]:
+        L.append(f"- **{c['name']}** ({c['plat']}:{c['handle']}) {c['score']}: " + "; ".join(c["why"]))
+        if c["auto_line"]:
+            L.append(f"  - automation evidence: \"{c['auto_line']}\"")
+        if c.get("ai_ban"):
+            L.append(f"  - AI rule evidence: \"{c['ai_ban']}\"")
+    adds = [c for c in cand if c["added"]]
+    if adds:
+        L += ["", "## Scope additions", ""]
+        for c in adds[:30]:
+            L.append(f"- {c['plat']}:{c['handle']}: " + ", ".join(f"`{t}`" for t in c["added"][:8]) + (f" (+{len(c['added'])-8} more)" if len(c["added"]) > 8 else ""))
+    L += ["", "## Cross-check against bounty-targets-data", ""]
+    for p in plats:
+        x = cross[p]
+        L.append(f"- {p}: {len(x['only_bbscope'])} only in our poll (private/invite or not public), "
+                 f"{len(x['only_btd'])} only in bounty-targets-data" + (f", {len(x['btd_new'])} new in it since last run" if x["btd_new"] else ""))
+        if x["btd_new"]:
+            L.append("  - new there: " + ", ".join(f"`{h}`" for h in x["btd_new"][:15]))
+        if x["only_btd"] and p in ("h1", "it"):
+            L.append("  - missed by our poll: " + ", ".join(f"`{h}`" for h in x["only_btd"][:10]))
+    L += ["", "Scoring: fresh launch (<=14d +30, <=30d +20, <=90d +8), new +10, scope additions up to +20, bounty +15 / none -30, "
+          "max payout up to +20, min bounty >=100 +5, open scope +5, wildcard +5 with app signals / -15 without, web targets up to +10 "
+          "(none -15), multi-role SaaS keywords +20 (one signal +10), free/trial +10, open source +10, AI/agent/MCP +15, "
+          "SSO/SCIM +5, changelog +5, signup friction -15 each (cap -30), alias rejected before -20, H1 age >5y -10 / <1y +10, "
+          "triage_active/fast_payments +5 each, response efficiency <70% -10, automation ban? -15, AI-text ban? -10. "
+          "Keyword signals need policy text, which only H1 provides; BC/YWH/IT rows are under-scored there. "
+          "Dropped unless --include: " + ", ".join(DROP_CATS) + ". Paused/suspended programs are never ranked.", ""]
+    return "\n".join(L)
+
+def main():
+    ap = argparse.ArgumentParser(description="Poll bounty programs, diff against the last snapshot, rank new/changed ones into notes/new-programs.md. Lists only, never activates.")
+    ap.add_argument("--platforms", default="h1,it,bc,ywh", type=lambda s: s.split(","), help="comma list (default all)")
+    ap.add_argument("--bbscope-bc", action="store_true", help="poll Bugcrowd with bbscope too (public-only, >7 min); default uses bounty-targets-data, same public data")
+    ap.add_argument("--reuse-scope", action="store_true", help="skip bbscope, reuse today's snapshot files (testing)")
+    ap.add_argument("--no-btd", action="store_true", help="do not git pull bounty-targets-data")
+    ap.add_argument("--only-changed", action="store_true", help="rank only new or scope-changed programs")
+    ap.add_argument("--top", type=int, default=40, help="rows in the ranked table (default 40)")
+    ap.add_argument("--out", default=str(OUT), help="markdown output path")
+    ap.add_argument("--dry-run", action="store_true", help="do not save state.json / ranked.json")
+    ap.add_argument("--include", default="", type=lambda s: [x for x in s.split(",") if x],
+                    help="comma list of dropped categories to rank anyway: " + ",".join(DROP_CATS))
+    ap.add_argument("--state", default=str(WATCH / "state.json"), help="state file (default %(default)s)")
+    args = ap.parse_args()
+    WATCH.mkdir(parents=True, exist_ok=True)
+    lock = open(WATCH / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("program-watch: another run holds the lock, not starting a second one")
+    cand, skipped, cross, scope, plats, paused, dropped = build(args)
+    md = render(cand, skipped, cross, scope, plats, paused, dropped, args)
+    pathlib.Path(args.out).write_text(md)
+    log(f"wrote {args.out}: {len(cand)} ranked candidates, {len(skipped)} already engaged")
+
+if __name__ == "__main__":
+    main()

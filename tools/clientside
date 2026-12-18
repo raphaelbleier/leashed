@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Passive client-side hooks for playwright-cli (postMessage, SW, storage, URL->DOM sinks).
+
+  tools/clientside open <session> [url] [--headed]   open a session with the opt-in hooks config
+  tools/clientside dump <session> [--out FILE|--slug SLUG] [--summary]
+  tools/clientside summary FILE.jsonl
+
+`open` = `playwright-cli -s=<session> open --config=.playwright/cli.clientside.config.json ...`; the config is
+the default one (same proxy and CA pin) plus `browser.initPage` -> tools/clientside-hooks/init-page.js, which
+injects tools/clientside-hooks/hooks.js into every page and frame. The default .playwright/cli.config.json is
+untouched. The hooks only observe (they call the original APIs with the original arguments); they send no
+traffic. `dump` reads window.__bbcs of the session's current page via `playwright-cli eval`, adds a storage
+snapshot (localStorage/sessionStorage key names, IndexedDB names, SW registrations) and writes JSONL to
+engagements/<slug>/work/clientside/<session>-<UTC time>.jsonl (or --out). Token-looking values are cut to
+8 chars + length.
+"""
+import argparse, datetime as dt, json, os, pathlib, re, subprocess, sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CFG = ROOT / ".playwright" / "cli.clientside.config.json"
+PW = os.path.expanduser("~/.npm-global/bin/playwright-cli")
+ENV = dict(os.environ, PATH=os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.npm-global/bin"))
+EVAL = "() => window.__bbcs_snapshot ? window.__bbcs_snapshot().then(s => JSON.stringify([...window.__bbcs, s])) : 'null'"
+
+
+def pw(*a):
+    return subprocess.run([PW, *a], capture_output=True, text=True, env=ENV, cwd=str(ROOT)).stdout
+
+
+def result(out):
+    m = re.search(r"### Result\n(.*?)\n### ", out, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def cmd_open(a):
+    args = [f"-s={a.session}", "open", f"--config={CFG}"] + (["--headed"] if a.headed else []) + ([a.url] if a.url else [])
+    sys.stdout.write("".join(l for l in pw(*args).splitlines(True) if not re.match(r"[║╔╚]", l)))
+
+
+def cmd_dump(a):
+    raw = result(pw(f"-s={a.session}", "eval", EVAL))
+    if not raw or raw == "null":
+        sys.exit("no hook data: session not opened with `tools/clientside open`, or no page loaded")
+    entries = json.loads(json.loads(raw))
+    if a.out:
+        out = pathlib.Path(a.out)
+    else:
+        d = ROOT / "engagements" / a.slug / "work" / "clientside" if a.slug else ROOT / "work" / "clientside"
+        out = d / f"{a.session}-{dt.datetime.utcnow():%Y%m%dT%H%M%SZ}.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    print(f"{len(entries)} entries -> {out}")
+    if a.summary:
+        summary(out)
+
+
+def summary(path):
+    es = [json.loads(l) for l in pathlib.Path(path).read_text().splitlines() if l.strip()]
+    def sel(k): return [e for e in es if e["kind"] == k]
+    for e in sel("message-listener"):
+        flag = "origin check in source" if e["staticOriginCheck"] else "NO origin check in source"
+        print(f"[listener] {e['url']} ({e['how']}): {flag}\n    {e.get('src','')[:140]!r}")
+    for e in sel("message-received"):
+        print(f"[received] {e['url']} from {e.get('from')}: origin read={e['originRead']} data tokenish={e['data'].get('tokenish')} keys={e['tokenKeys']}")
+    for e in sel("postMessage-send"):
+        w = "WILDCARD " if e["wildcard"] else ""
+        t = "TOKEN-LOOKING " if e["data"].get("tokenish") or e["tokenKeys"] else ""
+        print(f"[send] {e['url']} -> {w}{t}targetOrigin={e['targetOrigin']} keys={e['tokenKeys']}")
+    for e in sel("url-to-sink"):
+        print(f"[sink] {e['url']}: {e['param']} -> {e['sink']}: {e['value'][:80]!r}")
+    for e in sel("sw-register"):
+        print(f"[sw] {e['url']}: {e['script']} scope={e.get('scope')}")
+    for e in sel("storage-set"):
+        print(f"[storage-set] {e['area']}.{e['key']} tokenish={e['value'].get('tokenish')}")
+    for e in sel("idb-open") + sel("broadcast-open") + sel("window.open"):
+        print(f"[{e['kind']}] {e['url']}: {e.get('name') or e.get('url')}")
+    for e in sel("storage-snapshot"):
+        t = [k["key"] for k in e["local"] + e["session"] if k["tokenish"]]
+        print(f"[snapshot] {e['url']}: local={len(e['local'])} session={len(e['session'])} idb={e['idb']} sw={e['sw']} tokenish keys={t}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    o = s.add_parser("open"); o.add_argument("session"); o.add_argument("url", nargs="?"); o.add_argument("--headed", action="store_true"); o.set_defaults(f=cmd_open)
+    d = s.add_parser("dump"); d.add_argument("session"); d.add_argument("--out"); d.add_argument("--slug"); d.add_argument("--summary", action="store_true"); d.set_defaults(f=cmd_dump)
+    m = s.add_parser("summary"); m.add_argument("file"); m.set_defaults(f=lambda a: summary(a.file))
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,5 +2,5 @@
 useDefault = true
 
 [allowlist]
-description = "placeholder tokens in the hunt-idor skill text (USER_A_SESSION, USER_B_TOKEN)"
-regexes = ['''USER_[AB]_(SESSION|TOKEN)''', '''session=USER_[AB]''']
+description = "placeholder tokens in skill text (USER_A_SESSION, USER_B_TOKEN, ADMIN_TOKEN, ATTACKER_TOKEN, YOUR_TOKEN)"
+regexes = ['''USER_[AB]_(SESSION|TOKEN)''', '''session=USER_[AB]''', '''\b(ADMIN|ATTACKER|YOUR)_TOKEN\b''']

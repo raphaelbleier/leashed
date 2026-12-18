@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""List untested or unevidenced cells of an engagement's coverage ledger.
+
+Ledger: engagements/<slug>/work/coverage.tsv, tab-separated, header line optional:
+
+    surface  class  outcome  evidence-ref  date
+
+outcome is one of reported, no_issue_found, ruled_out, not_applicable, needs_follow_up.
+evidence-ref is a proxylog ts, a work/test-log.md line or a docs quote. A negative outcome
+(no_issue_found, ruled_out, not_applicable) without one does not count as tested.
+
+Crown-jewel surfaces come from work/surface.md: lines tagged [cj] if any exist, otherwise
+every ##/### heading and every bullet that starts with a **bold label**. A surface with no
+ledger row at all (case-insensitive substring match either way) is reported as uncovered.
+
+Usage:
+  tools/coverage-gaps <slug>     gaps for one engagement (substring match on the slug)
+  tools/coverage-gaps --all      one summary line per engagement with a work/ dir
+"""
+import argparse
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENG = os.path.join(ROOT, "engagements")
+OUTCOMES = {"reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"}
+NEGATIVE = {"no_issue_found", "ruled_out", "not_applicable"}
+
+
+def read_ledger(path):
+    rows, bad = [], []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = [c.strip() for c in line.split("\t")] + [""] * 5
+            if n == 1 and cols[0].lower() == "surface":
+                continue
+            row = {"line": n, "surface": cols[0], "class": cols[1], "outcome": cols[2].lower(),
+                   "evidence": cols[3], "date": cols[4]}
+            (rows if row["outcome"] in OUTCOMES else bad).append(row)
+    return rows, bad
+
+
+def crown_jewels(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    tagged = [re.sub(r"\[cj\]", "", l, flags=re.I).strip(" -#*") for l in lines if re.search(r"\[cj\]", l, re.I)]
+    if tagged:
+        return [t.split(":")[0].strip("* ") for t in tagged if t]
+    out = []
+    for l in lines:
+        m = re.match(r"#{2,3}\s+(.+)", l) or re.match(r"\s*[-*]\s+\*\*([^*]+)\*\*", l)
+        if m:
+            out.append(m.group(1).strip().rstrip(":").strip())
+    return out
+
+
+def gaps(slug_dir):
+    work = os.path.join(slug_dir, "work")
+    ledger = os.path.join(work, "coverage.tsv")
+    cj = crown_jewels(os.path.join(work, "surface.md"))
+    if not os.path.exists(ledger):
+        return None, cj
+    rows, bad = read_ledger(ledger)
+    follow = [r for r in rows if r["outcome"] == "needs_follow_up"]
+    noev = [r for r in rows if r["outcome"] in NEGATIVE and not r["evidence"]]
+    surf = [r["surface"].lower() for r in rows]
+    uncovered = [c for c in (cj or []) if not any(c.lower() in s or s in c.lower() for s in surf if s)]
+    return {"rows": rows, "bad": bad, "follow": follow, "noev": noev, "uncovered": uncovered}, cj
+
+
+def fmt(r):
+    return f"  L{r['line']}: {r['surface']} x {r['class']} [{r['outcome']}] {r['evidence'] or '-'} {r['date']}".rstrip()
+
+
+def one(slug):
+    hits = sorted(d for d in os.listdir(ENG) if slug in d and os.path.isdir(os.path.join(ENG, d)))
+    if not hits:
+        sys.exit(f"no engagement matches {slug!r}")
+    if len(hits) > 1 and slug not in hits:
+        sys.exit("ambiguous: " + ", ".join(hits))
+    name = slug if slug in hits else hits[0]
+    g, cj = gaps(os.path.join(ENG, name))
+    print(f"== {name}")
+    if g is None:
+        print("  no coverage.tsv (work/coverage.tsv missing): nothing counts as tested")
+        if cj:
+            print(f"  crown-jewel surfaces in surface.md with no row ({len(cj)}):")
+            for c in cj:
+                print("   - " + c)
+        elif cj is None:
+            print("  no surface.md either")
+        else:
+            print("  surface.md has no [cj] tags, ## headings or **bold** bullets")
+        return 1
+    print(f"  {len(g['rows'])} rows")
+    for title, key in (("needs_follow_up", "follow"), ("negative without evidence-ref (not tested)", "noev")):
+        print(f"  {title}: {len(g[key])}")
+        for r in g[key]:
+            print("  " + fmt(r))
+    if g["bad"]:
+        print(f"  rows with unknown outcome: {len(g['bad'])}")
+        for r in g["bad"]:
+            print("  " + fmt(r))
+    if cj is None:
+        print("  no surface.md: crown-jewel check skipped")
+    else:
+        print(f"  crown-jewel surfaces with no row: {len(g['uncovered'])}")
+        for c in g["uncovered"]:
+            print("   - " + c)
+    return 1 if (g["follow"] or g["noev"] or g["uncovered"] or g["bad"]) else 0
+
+
+def summary():
+    print("engagement\trows\tfollow_up\tno_evidence\tcj_uncovered")
+    for d in sorted(os.listdir(ENG)):
+        p = os.path.join(ENG, d)
+        if not os.path.isdir(os.path.join(p, "work")):
+            continue
+        g, cj = gaps(p)
+        if g is None:
+            print(f"{d}\t-\t-\t-\t{len(cj) if cj else '-'}\tno coverage.tsv")
+        else:
+            uc = len(g["uncovered"]) if cj is not None else "-"
+            print(f"{d}\t{len(g['rows'])}\t{len(g['follow'])}\t{len(g['noev'])}\t{uc}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("slug", nargs="?")
+    ap.add_argument("--all", action="store_true")
+    a = ap.parse_args()
+    if a.all:
+        summary()
+        return 0
+    if not a.slug:
+        ap.error("slug or --all required")
+    return one(a.slug)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

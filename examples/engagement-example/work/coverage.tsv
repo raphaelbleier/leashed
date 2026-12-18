@@ -1,0 +1,4 @@
+surface	class	outcome	evidence-ref	date
+orders API	idor	reported	findings/ex-001/report.md	2026-01-02
+login form	auth	no_issue_found	work/test-log.md:12	2026-01-02
+invoice export	idor	no_issue_found		2026-01-03

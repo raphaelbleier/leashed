@@ -1,0 +1,4 @@
+{"ev":"response","ts":"2026-01-01T10:00:00Z","engagement":"example-co","method":"GET","url":"https://app.example.com/api/orders/4711?expand=items","status":200}
+{"ev":"response","ts":"2026-01-01T10:00:01Z","engagement":"example-co","method":"GET","url":"https://app.example.com/api/orders/4712","status":403}
+{"ev":"response","ts":"2026-01-01T10:00:02Z","engagement":"example-co","method":"POST","url":"https://app.example.com/api/orders","status":201}
+{"ev":"response","ts":"2026-01-01T10:00:03Z","engagement":"example-co","method":"GET","url":"https://app.example.com/static/app.9f3a1c.js","status":200}

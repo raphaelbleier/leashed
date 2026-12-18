@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Passive access matrix + producer->consumer object flow from Caido history. Sends nothing to any target.
+
+Reads the engagement's Caido history through caido-mcp-server (LEASHED_CAIDO_MCP; history toolset, the same stdio path as
+`tools/authz-diff --source caido`), keeps only requests whose host is in scope.yaml in_scope (enforcer
+matcher, read-only), works out which identity sent each request and writes two reports:
+
+  routes       (host, method, route template) x identity matrix with status codes, plus leads:
+               single_identity  route seen with only one identity (replay as the others)
+               refused_only     every identity that tried it was refused (401/403/login redirect)
+               inverted         a lower identity got 2xx where a higher one was refused
+               cross_marker     a response carried another identity's marker (session context says otherwise)
+  object-flow  (producer route, id field, consumer route) triples: an id first appeared in a response to
+               identity X and was later sent by X; marked where the other identities never sent X's ids there.
+
+Identity, without any secret (Caido redacts Cookie/Authorization values; secrets/ is never read):
+  1. header        literal (non env:) header values that only one identity in work/authz-profiles.json has, or
+                   "access_gaps": {"header_map": {"<header>": {"<value substring>": "<identity>"}}}
+  2. login         request to a login-like path whose body contains a literal marker of exactly one identity
+  3. marker        response body (not echoed from the request) contains literal markers of exactly one identity
+  4. near          authenticated request without own signal: the anchored identity before/after it within
+                   --window seconds (both sides must agree when both exist)
+  no Authorization/Cookie/API-key header = anon; authenticated but unexplained = unknown.
+Optional "access_gaps": {"rank": {"admin": 3, "A": 2, "B": 2, "lowrole": 1, "anon": 0}} orders identities for
+the inverted lead (default: anon 0, names like low/viewer/guest/member/readonly 1, others 2).
+
+Output: engagements/<slug>/work/access-gaps.md and .json. Every lead carries a replay hint (method, route,
+example Caido id, identity to replay as) and a coverage.tsv class suggestion (authz-B / idor-flow).
+Leads, never verdicts: confirm with tools/authz-diff or a manual A/B replay.
+
+  tools/access-gaps <slug> [--since YYYY-MM-DD] [--last N] [--budget SEC]
+  tools/access-gaps --selftest
+"""
+import argparse, datetime as dt, hashlib, importlib.machinery, importlib.util, json, pathlib, re, sys, time
+from urllib.parse import urlsplit, parse_qsl, quote
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+AD = _load("bb_authz_diff", ROOT / "tools/authz-diff")          # Mcp client, HTTPQL builder, enforcer loader, json helpers
+P2O = _load("bb_proxylog2openapi", ROOT / "tools/proxylog2openapi")  # template_path ({id} collapsing)
+
+AUTH_HEADERS = {"authorization", "cookie", "x-api-key", "api-key", "x-auth-token", "x-access-token", "proxy-authorization"}
+MIXED_ID = re.compile(r"^(?=.*\d)(?=.*[a-z])[a-z0-9_-]{16,64}$", re.I)   # cuid / base62 / ulid-like segments
+ID_FIELD = re.compile(r"(?i)^(id|uuid|guid|slug|key|token|number|.+[_-]id|.+Id|.+ID|.+_?uuid|.+_?guid|.+_?slug|.+_key|.+Key|"
+                      r".+_number|.+Number|(order|invoice|account|record|ticket|user|org|project|workspace|team)(_?no|_?num)?)$")
+SECRETISH = re.compile(r"(?i)(token|secret|key|password|passwd|csrf|xsrf|nonce|signature|sig|session|auth|code|otp)")
+NOT_ID_VALUE = {"true", "false", "null", "none", "undefined"}
+KV = re.compile(r'"([A-Za-z_][\w.-]{0,60})"\s*:\s*("([^"\\]{1,80})"|(-?\d{1,20})\b)')
+REFUSED, OK, OTHER = "refused", "ok", "other"
+LOW_NAME = re.compile(r"(?i)(low|view|guest|read|member|limited|basic|restricted)")
+
+
+def warn(*a):
+    print("access-gaps:", *a, file=sys.stderr)
+
+
+# ---------- normalisation ----------
+def route_of(path):
+    t = P2O.template_path(path or "/")
+    segs, n = t.split("/"), t.count("{id")
+    for i, s in enumerate(segs):
+        if s and not s.startswith("{") and MIXED_ID.match(s):
+            n += 1
+            segs[i] = "{id}" if n == 1 else f"{{id{n}}}"
+    return "/".join(segs) or "/"
+
+
+def route_regex(host, route):
+    """URL regex for tools/authz-diff --url: literal segments escaped, {id..} = one segment."""
+    segs = ["[^/]+" if s.startswith("{id") else re.escape(s) for s in route.split("/")]
+    return re.escape(host) + "/".join(segs) + r"(\?|$)"
+
+
+def id_like(v):
+    v = str(v)
+    if v.lower() in NOT_ID_VALUE or len(v) > 80:
+        return False
+    if AD.EPOCH.fullmatch(v):
+        return False
+    if AD.NUM.match(v):
+        return len(v) >= 3
+    return bool(AD.UUID.match(v) or AD.HEX.match(v) or MIXED_ID.match(v))
+
+
+def show(field, v):
+    """Value as printed: id values verbatim (own test objects), secret-ish fields only as a hash."""
+    if SECRETISH.search(field or "") and not re.search(r"(?i)(_id|id)$", field or ""):
+        return "sha:" + hashlib.sha256(str(v).encode()).hexdigest()[:8]
+    return str(v)
+
+
+def safe_url(url):
+    u = urlsplit(url)
+    q = "&".join(f"{k}={'<redacted>' if SECRETISH.search(k) else quote(v, safe='{}-_.~')}"
+                 for k, v in parse_qsl(u.query, keep_blank_values=True))
+    return f"{u.scheme}://{u.netloc}{u.path}" + (f"?{q}" if q else "")
+
+
+def produced_ids(body):
+    """(field, value) pairs from a response body: JSON leaves if it parses, else "key": value pairs (truncated JSON, inline JSON in HTML)."""
+    out, j = [], AD.parse_json(body)
+    if j is not None:
+        for k, v in AD.flatten(j).items():
+            leaf = re.sub(r"\[\d+\]", "", k).rsplit(".", 1)[-1]
+            v = v[1:-1] if v.startswith('"') and v.endswith('"') else v
+            if ID_FIELD.match(leaf) and id_like(v):
+                out.append((leaf, v))
+    else:
+        for m in KV.finditer((body or "")[:2_000_000]):
+            v = m.group(3) if m.group(3) is not None else m.group(4)
+            if ID_FIELD.match(m.group(1)) and id_like(v):
+                out.append((m.group(1), v))
+    return out
+
+
+def sent_ids(path, query, body, ctype):
+    """(location, value) pairs the request sends: path segments, query params, JSON / form body leaves."""
+    out = [(f"path[{i}]", s) for i, s in enumerate((path or "/").split("/")) if s and id_like(s)]
+    out += [(f"query:{k}", v) for k, v in parse_qsl(query or "", keep_blank_values=True) if id_like(v)]
+    j = AD.parse_json(body) if body else None
+    if j is not None:
+        for k, v in AD.flatten(j).items():
+            v = v[1:-1] if v.startswith('"') and v.endswith('"') else v
+            if id_like(v):
+                out.append(("body:" + re.sub(r"\[\d+\]", "[]", k), v))
+    elif body and "x-www-form-urlencoded" in (ctype or ""):
+        out += [(f"form:{k}", v) for k, v in parse_qsl(body, keep_blank_values=True) if id_like(v)]
+    return out
+
+
+def outcome(status, location=""):
+    loc = urlsplit(location or "")
+    if status in (401, 403) or (300 <= status < 400 and AD.LOGIN_PATH.search(loc.path + "?" + loc.query)):
+        return REFUSED
+    if 200 <= status < 300:
+        return OK
+    return OTHER
+
+
+# ---------- identity profile (no secrets) ----------
+def load_idents(path):
+    """-> dict with names, anon set, literal markers, discriminating header rules, rank, auth header names."""
+    prof = json.loads(path.read_text()) if path and path.exists() else {}
+    ag = prof.get("access_gaps") or {}
+    idents = prof.get("identities") or {}
+    names = list(idents) or ["A", "B", "anon"]
+    anon = {n for n, d in idents.items() if (d or {}).get("strip") or n == "anon"} or {"anon"}
+    if "anon" not in names and not (anon & set(names)):
+        names.append("anon")
+    markers, lit = {}, {}
+    auth_names = set(AUTH_HEADERS)
+    for n, d in idents.items():
+        d = d or {}
+        markers[n] = [m for m in d.get("markers") or [] if "env:" not in str(m) and len(str(m)) >= 4]
+        for k, v in (d.get("headers") or {}).items():
+            if n not in anon and ("env:" in str(v) or k.lower() in AUTH_HEADERS):
+                auth_names.add(k.lower())       # header that carries a credential: its presence means authenticated
+            if "env:" not in str(v):
+                lit.setdefault((k.lower(), str(v)), set()).add(n)
+    for n in anon:   # headers the anon profile also sends (app/client ids) say nothing about authentication
+        for k in ((idents.get(n) or {}).get("headers") or {}):
+            if k.lower() not in AUTH_HEADERS:
+                auth_names.discard(k.lower())
+    rules = [(k, v, next(iter(who))) for (k, v), who in lit.items() if len(who) == 1 and not (who & anon)]
+    for h, m in (ag.get("header_map") or {}).items():
+        for sub, who in m.items():
+            rules.append((h.lower(), str(sub), who))
+    rank = {n: (0 if n in anon else 1 if LOW_NAME.search(n) else 2) for n in names}
+    rank.update(ag.get("rank") or {})
+    return {"names": names, "anon": anon, "markers": markers, "rules": rules, "rank": rank, "auth_headers": auth_names,
+            "baseline": prof.get("baseline", "A"), "profile": str(path) if path and path.exists() else None}
+
+
+def markers_hit(text, markers, exclude_text):
+    t, ex = (text or "").lower(), (exclude_text or "").lower()
+    return {n for n, ms in markers.items() for m in ms if m.lower() in t and m.lower() not in ex}
+
+
+def attribute(recs, prof, window):
+    """Sets rec['ident'] and rec['how'] on every record (sorted oldest first). Returns cross_marker leads."""
+    anon_name = sorted(prof["anon"])[0] if prof["anon"] else "anon"
+    for r in recs:
+        h = r["req_headers"]
+        r["authed"] = any(k in h for k in prof["auth_headers"])
+        r["ident"], r["how"], r["marker_of"] = None, None, None
+        for k, sub, who in prof["rules"]:
+            if k in h and (h[k] == sub or (sub and sub in h[k])):
+                r["ident"], r["how"] = who, "header"
+                break
+        if r["ident"]:
+            continue
+        if not r["authed"]:
+            r["ident"], r["how"] = anon_name, "no-auth"
+            continue
+        sent_text = r["url"] + " " + (r["req_body"] or "")
+        if AD.LOGIN_PATH.search(r["path"]) and r["req_body"]:
+            who = markers_hit(r["req_body"], {n: m for n, m in prof["markers"].items() if n not in prof["anon"]}, "")
+            if len(who) == 1:
+                r["ident"], r["how"] = who.pop(), "login"
+                continue
+        who = markers_hit(r["resp_body"], {n: m for n, m in prof["markers"].items() if n not in prof["anon"]}, sent_text)
+        if len(who) == 1:
+            r["ident"], r["how"], r["marker_of"] = next(iter(who)), "marker", next(iter(who))
+    anchors = [i for i, r in enumerate(recs) if r["how"] in ("header", "login", "marker")]
+
+    def near(i, skip_self=True):
+        t = recs[i]["t"]
+        prev = next((recs[j] for j in reversed(anchors) if j < i and t - recs[j]["t"] <= window), None)
+        nxt = next((recs[j] for j in anchors if j > i and recs[j]["t"] - t <= window), None)
+        return prev, nxt
+    cross = {}
+    for i, r in enumerate(recs):   # marker in a response whose surrounding session clearly belongs to someone else
+        if r["how"] != "marker":
+            continue
+        p, n = near(i)
+        if p and n and p["ident"] == n["ident"] != r["ident"]:
+            k = (r["method"], r["host"], r["route"], r["ident"], p["ident"])
+            c = cross.setdefault(k, {"kind": "cross_marker", "marker_of": r["ident"], "session_of": p["ident"], "cid": r["cid"],
+                                     "method": r["method"], "host": r["host"], "route": r["route"], "url": safe_url(r["url"]),
+                                     "status": r["status"], "count": 0, "replay_as": [p["ident"]], "coverage_class": "authz-B"})
+            c["count"] += 1
+            r["ident"], r["how"] = p["ident"], "near"
+    cross = sorted(cross.values(), key=lambda c: ("{id" not in c["route"], -c["count"]))
+    for i, r in enumerate(recs):
+        if r["ident"]:
+            continue
+        p, n = near(i)
+        pick = {x["ident"] for x in (p, n) if x}
+        r["ident"], r["how"] = (pick.pop(), "near") if len(pick) == 1 else ("unknown", "unknown")
+    return cross
+
+
+# ---------- analysis ----------
+def analyse(recs, prof, top):
+    recs.sort(key=lambda r: (r["t"], int(r["cid"]) if str(r["cid"]).isdigit() else 0))
+    cross = attribute(recs, prof, prof.get("window", 300))
+    known = [n for n in prof["names"]]
+    cols = known + (["unknown"] if any(r["ident"] == "unknown" for r in recs) else [])
+    # routes matrix
+    M = {}
+    for r in recs:
+        key = (r["host"], r["method"], r["route"])
+        cell = M.setdefault(key, {"cells": {}, "example": {}, "object": "{id" in r["route"]})
+        c = cell["cells"].setdefault(r["ident"], {"statuses": {}, "outcomes": set()})
+        c["statuses"][r["status"]] = c["statuses"].get(r["status"], 0) + 1
+        c["outcomes"].add(outcome(r["status"], r["location"]))
+        cell["example"].setdefault(r["ident"], {"cid": r["cid"], "url": safe_url(r["url"])})
+    rank = prof["rank"]
+    leads = {"single_identity": [], "refused_only": [], "inverted": [], "cross_marker": cross}
+
+    def hint(key, cell, as_idents, src):
+        h, m, rt = key
+        ex = cell["example"][src]
+        return {"method": m, "route": f"{h}{rt}", "example_cid": ex["cid"], "example_url": ex["url"], "from_identity": src,
+                "replay_as": as_idents,
+                "authz_diff": f"tools/authz-diff <slug> --source caido --url '{route_regex(h, rt)}'"
+                              + (f" --identities {','.join(as_idents)}" if as_idents else "") + ("" if m in ("GET", "HEAD") else " --allow-writes"),
+                "coverage_class": "authz-B"}
+    for key, cell in M.items():
+        idents = [i for i in cell["cells"] if i != "unknown"]
+        allout = set().union(*(c["outcomes"] for c in cell["cells"].values()))
+        if len(idents) == 1 and OK in cell["cells"][idents[0]]["outcomes"]:
+            src = idents[0]
+            leads["single_identity"].append({**hint(key, cell, [n for n in known if n != src], src),
+                                             "seen": f"{src}:{fmt_st(cell['cells'][src]['statuses'])}", "object_route": cell["object"]})
+        if allout == {REFUSED}:
+            tried = [i for i in cell["cells"]]
+            src = tried[0]
+            leads["refused_only"].append({**hint(key, cell, [n for n in known if n not in tried and n not in prof["anon"]], src),
+                                          "seen": ", ".join(f"{i}:{fmt_st(c['statuses'])}" for i, c in cell["cells"].items()),
+                                          "object_route": cell["object"]})
+        for lo in idents if not AD.LOGIN_PATH.search(key[2]) else ():   # login pages redirect signed-in users: normal
+            for hi in idents:
+                if rank.get(lo, 2) < rank.get(hi, 2) and OK in cell["cells"][lo]["outcomes"] and REFUSED in cell["cells"][hi]["outcomes"]:
+                    leads["inverted"].append({**hint(key, cell, [lo], lo), "lower": lo, "higher": hi,
+                                              "seen": f"{lo}:{fmt_st(cell['cells'][lo]['statuses'])} vs {hi}:{fmt_st(cell['cells'][hi]['statuses'])}",
+                                              "object_route": cell["object"]})
+    for k in ("single_identity", "refused_only", "inverted"):
+        leads[k].sort(key=lambda x: (not x["object_route"], x["method"] in ("GET", "HEAD"), x["route"]))
+    # object flow
+    produced, sent_by = {}, {}   # value -> (ident, host, route, field, cid, t); (ident, consumer route) -> set(values)
+    ever_sent = set()
+    triples = {}
+    for r in recs:
+        who = r["ident"]
+        for loc, v in sent_ids(r["path"], r["query"], r["req_body"], r["req_headers"].get("content-type", "")):
+            sent_by.setdefault((who, r["host"], r["method"], r["route"]), set()).add(v)
+            p = produced.get(v)
+            if p and p["ident"] == who and who != "unknown" and p["cid"] != r["cid"]:
+                k = (p["host"], p["route"], p["field"], r["host"], r["method"], r["route"], loc, who)
+                t = triples.setdefault(k, {"n": 0, "values": [], "example_cid": r["cid"], "producer_cid": p["cid"],
+                                           "example_url": safe_url(r["url"]), "values_set": set()})
+                t["n"] += 1
+                t["values_set"].add(v)
+                if len(t["values"]) < 3 and show(p["field"], v) not in t["values"]:
+                    t["values"].append(show(p["field"], v))
+            ever_sent.add(v)
+        if who == "unknown" or not (200 <= r["status"] < 300):
+            continue
+        for field, v in produced_ids(r["resp_body"]):
+            if v not in produced and v not in ever_sent:
+                produced[v] = {"ident": who, "host": r["host"], "route": f"{r['method']} {r['route']}", "field": field, "cid": r["cid"], "t": r["t"]}
+    flows = []
+    for (ph, pr, field, ch, cm, cr, loc, who), t in triples.items():
+        others = [n for n in known if n != who]
+        never = [o for o in others if not (sent_by.get((o, ch, cm, cr), set()) & t["values_set"])]
+        used = [o for o in others if (o, ch, cm, cr) in sent_by]
+        flows.append({"producer": f"{ph} {pr}", "id_field": field, "consumer": f"{cm} {ch}{cr}", "consumer_loc": loc,
+                      "identity": who, "count": t["n"], "values": t["values"], "producer_cid": t["producer_cid"],
+                      "example_cid": t["example_cid"], "example_url": t["example_url"],
+                      "others_never_sent": never, "others_used_route": used, "candidate": bool(never),
+                      "replay_as": [o for o in never if o not in prof["anon"]] + [o for o in never if o in prof["anon"]],
+                      "coverage_class": "idor-flow"})
+    flows.sort(key=lambda f: (not f["candidate"], -len(f["others_used_route"]), f["consumer_loc"].startswith("query:_"), -f["count"]))
+    matrix = [{"host": h, "method": m, "route": rt, "object_route": c["object"],
+               "cells": {i: fmt_st(x["statuses"]) for i, x in c["cells"].items()}} for (h, m, rt), c in sorted(M.items())]
+    stats = {"requests": len(recs), "routes": len(M), "by_identity": {}, "by_how": {}, "produced_ids": len(produced), "triples": len(flows)}
+    for r in recs:
+        stats["by_identity"][r["ident"]] = stats["by_identity"].get(r["ident"], 0) + 1
+        stats["by_how"][r["how"]] = stats["by_how"].get(r["how"], 0) + 1
+    capped = {k: v[:top] for k, v in leads.items()}
+    return {"columns": cols, "matrix": matrix, "leads": capped, "lead_totals": {k: len(v) for k, v in leads.items()},
+            "flows": flows[:top * 3], "flow_totals": {"triples": len(flows), "candidates": sum(f["candidate"] for f in flows)}, "stats": stats}
+
+
+def fmt_st(st):
+    return " ".join(f"{s}x{n}" if n > 1 else str(s) for s, n in sorted(st.items()))
+
+
+# ---------- Caido input ----------
+def ts(s):
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return 0.0
+
+
+def fetch(slug, eng, since, last, body_limit, budget, include_static):
+    """-> (records, meta). Read-only: caido_list_requests + caido_get_request on the history toolset."""
+    t0, notes = time.monotonic(), []
+    mcp = AD.Mcp(timeout=120)
+    httpql = AD.caido_query(eng, since, None)
+    listed, after = [], None
+    while len(listed) < last:
+        page = mcp.call("caido_list_requests", {"httpql": httpql, "limit": min(100, last - len(listed)), "order": "desc", **({"after": after} if after else {})})
+        reqs = page.get("requests") or []
+        listed += reqs
+        after = page.get("nextCursor")
+        if not page.get("hasMore") or not after or not reqs:
+            break
+        if time.monotonic() - t0 > budget / 3:
+            notes.append(f"LIMIT: listing stopped after {len(listed)} entries (budget {budget}s); use --since or --last")
+            break
+    else:
+        notes.append(f"LIMIT: only the newest {last} history entries were read (--last)")
+    keep = []
+    for r in listed:
+        u = urlsplit(r.get("url", ""))
+        host = (u.hostname or "").lower()
+        if not eng.score(host) or eng.path_blocked(host, u.path or "/"):
+            continue
+        if not include_static and AD.STATIC.search(u.path or ""):
+            continue
+        keep.append(r)
+    recs = []
+    for i in range(0, len(keep), 20):
+        if time.monotonic() - t0 > budget:
+            notes.append(f"LIMIT: fetched {len(recs)} of {len(keep)} in-scope requests within --budget {budget}s; newest first, older ones skipped")
+            break
+        chunk = keep[i:i + 20]
+        res = mcp.call("caido_get_request", {"ids": [c["id"] for c in chunk], "bodyLimit": body_limit,
+                                             "include": ["metadata", "requestHeaders", "requestBody", "responseHeaders", "responseBody"]})
+        for x in (res.get("requests") or [res]):
+            req, resp = x.get("request") or {}, x.get("response") or {}
+            hdrs = {h["name"].lower(): h["value"] for h in req.get("headers") or []}
+            if AD.TAG in hdrs.get("user-agent", ""):
+                continue  # authz-diff replay
+            rh = {h["name"].lower(): h["value"] for h in resp.get("headers") or []}
+            body = req.get("body") or ""
+            recs.append({"cid": str(x.get("id")), "t": ts(x.get("createdAt")), "method": (x.get("method") or "GET").upper(),
+                         "host": (x.get("host") or "").lower(), "path": x.get("path") or "/", "query": x.get("query") or "",
+                         "url": f"https://{x.get('host')}{x.get('path') or '/'}" + (f"?{x['query']}" if x.get("query") else ""),
+                         "status": int(x.get("statusCode") or 0), "location": rh.get("location", ""),
+                         "req_headers": hdrs, "req_body": None if "\x00" in body else body, "resp_body": resp.get("body") or ""})
+    mcp.close()
+    for r in recs:
+        r["route"] = route_of(r["path"])
+    return recs, {"httpql": httpql, "listed": len(listed), "in_scope": len(keep), "fetched": len(recs),
+                  "seconds": round(time.monotonic() - t0, 1), "limits": notes}
+
+
+# ---------- report ----------
+def cell(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def write(slug, out_md, out_json, res, meta):
+    s, L = res["stats"], []
+    meta["generated"] = dt.datetime.now().isoformat(timespec="seconds")
+    L += [f"# access-gaps {slug} {meta['generated']}", "",
+          f"- source: Caido history via caido-mcp-server (read-only), HTTPQL `{meta.get('httpql', '-')}`",
+          f"- listed {meta.get('listed', '-')}, in scope {meta.get('in_scope', '-')}, analysed {s['requests']} requests, "
+          f"{s['routes']} routes, {meta.get('seconds', '-')} s",
+          f"- identity profile: {meta.get('profile') or 'none (only anon/unknown)'}; window {meta.get('window')} s",
+          "- requests per identity: " + ", ".join(f"{k} {v}" for k, v in sorted(s["by_identity"].items())),
+          "- attributed by: " + ", ".join(f"{k} {v}" for k, v in sorted(s["by_how"].items())),
+          f"- leads: " + ", ".join(f"{k} {v}" for k, v in res["lead_totals"].items())
+          + f"; object-flow triples {res['flow_totals']['triples']}, candidates {res['flow_totals']['candidates']}"]
+    L += [f"- **{n}**" for n in meta.get("limits") or []]
+    if s["by_identity"].get("unknown", 0) > s["requests"] / 2:
+        L.append("- most requests are `unknown`: add literal markers per identity or an `access_gaps.header_map` to work/authz-profiles.json")
+    L += ["", "Leads, not findings. Replay each one (tools/authz-diff or Caido replay with own A/B objects) and log the cell in coverage.tsv.", ""]
+    L += ["## Report 1: routes", ""]
+    for kind, title in (("inverted", "Lower identity 2xx where a higher one was refused"),
+                        ("cross_marker", "Response carried another identity's marker"),
+                        ("single_identity", "Seen with one identity only (2xx)"),
+                        ("refused_only", "Refused to everyone who tried")):
+        rows = res["leads"][kind]
+        L += [f"### {title} ({res['lead_totals'][kind]}{', top ' + str(len(rows)) if len(rows) < res['lead_totals'][kind] else ''})", ""]
+        if not rows:
+            L += ["none", ""]
+            continue
+        if kind == "cross_marker":
+            L += ["Expected where A and B share an org (user lists, mentions); a lead where the route serves one object.", "",
+                  "| marker of | session of | method | route | n | example url | status | caido id | class |", "|---|---|---|---|---|---|---|---|---|"]
+            L += [f"| {r['marker_of']} | {r['session_of']} | {r['method']} | {cell(r['host'] + r['route'])} | {r['count']} | {cell(r['url'])} | "
+                  f"{r['status']} | {r['cid']} | {r['coverage_class']} |" for r in rows]
+        else:
+            L += ["| method | route | seen | replay as | example (caido id) | class |", "|---|---|---|---|---|---|"]
+            L += [f"| {r['method']} | {cell(r['route'])} | {cell(r['seen'])} | {', '.join(r['replay_as']) or '-'} | "
+                  f"{r['example_cid']} | {r['coverage_class']} |" for r in rows]
+        L.append("")
+    L += ["### Matrix", "", "| host | method | route | " + " | ".join(res["columns"]) + " |", "|---|---|---|" + "---|" * len(res["columns"])]
+    for m in res["matrix"]:
+        L.append(f"| {m['host']} | {m['method']} | {cell(m['route'])} | " + " | ".join(m["cells"].get(c, "") for c in res["columns"]) + " |")
+    L += ["", "## Report 2: object-flow", "",
+          "Id first seen in a response to X, later sent by X. `never sent` = identities that never sent X's ids to that consumer: replay "
+          "the consumer request as them with X's id (one request), then the sibling sweep. Class idor-flow.", "",
+          "| cand | identity | producer | id field | consumer | where | n | ids | never sent | used route | consumer caido id |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for f in res["flows"]:
+        L.append(f"| {'**yes**' if f['candidate'] else 'no'} | {f['identity']} | {cell(f['producer'])} | {f['id_field']} | {cell(f['consumer'])} | "
+                 f"{cell(f['consumer_loc'])} | {f['count']} | {cell(', '.join(f['values']))} | {', '.join(f['others_never_sent']) or '-'} | "
+                 f"{', '.join(f['others_used_route']) or '-'} | {f['example_cid']} |")
+    if not res["flows"]:
+        L.append("| - | none |  |  |  |  |  |  |  |  |  |")
+    out_md.write_text("\n".join(L).replace("<slug>", slug) + "\n")
+    out_json.write_text(json.dumps({"meta": meta, **res}, indent=1, default=sorted).replace("<slug>", slug) + "\n")
+
+
+# ---------- selftest ----------
+def selftest():
+    t0 = time.monotonic()
+    prof = load_idents(None)
+    prof.update(names=["A", "B", "lowrole", "anon"], anon={"anon"}, markers={"A": ["alice@x.test"], "B": ["bob@x.test"], "lowrole": ["low@x.test"], "anon": []},
+                rules=[("x-test-account", "lowrole", "lowrole")], rank={"A": 2, "B": 2, "lowrole": 1, "anon": 0}, window=300)
+    prof["auth_headers"] = set(AUTH_HEADERS)
+    n = [0]
+
+    def R(t, who, method, path, status, resp=None, body=None, query="", hdrs=None):
+        n[0] += 1
+        h = {"cookie": "[REDACTED]"} if who else {}
+        h.update(hdrs or {})
+        if body:
+            h["content-type"] = "application/json"
+        return {"cid": str(n[0]), "t": float(t), "method": method, "host": "t.test", "path": path, "query": query,
+                "url": f"https://t.test{path}" + (f"?{query}" if query else ""), "status": status, "location": "",
+                "req_headers": h, "req_body": json.dumps(body) if body else None, "resp_body": json.dumps(resp) if resp is not None else "",
+                "route": route_of(path)}
+    recs = [
+        # A session (anchored by a marker on /api/me)
+        R(10, "A", "GET", "/api/me", 200, {"email": "alice@x.test", "id": 4711}),
+        R(11, "A", "POST", "/api/orders", 201, {"order_id": "9f3c2a10-1111-4222-8333-444455556666", "paid": True}, body={"item": "x"}),
+        R(12, "A", "GET", "/api/orders/9f3c2a10-1111-4222-8333-444455556666", 200, {"status": "open"}),
+        R(13, "A", "POST", "/api/invoices", 200, {"ok": True}, body={"orderId": "9f3c2a10-1111-4222-8333-444455556666"}),
+        R(14, "A", "GET", "/api/admin/users", 200, {"users": []}),
+        R(15, "A", "GET", "/api/reports/5501", 200, {"report": 1}),
+        # B session, much later
+        R(1000, "B", "GET", "/api/me", 200, {"email": "bob@x.test", "id": 4712}),
+        R(1001, "B", "GET", "/api/orders/7a3c2a10-1111-4222-8333-444455556666", 200, {"status": "open"}),
+        R(1002, "B", "GET", "/api/admin/users", 403, {"error": "forbidden"}),
+        R(1003, "B", "GET", "/api/billing/42424", 403, {"error": "forbidden"}),
+        R(1004, "B", "GET", "/api/orders/7a3c2a10-1111-4222-8333-444455556666/share", 200, {"x": 1}),  # B's own, not via a produced id
+        R(1005, "B", "GET", "/api/me/settings", 200, {"theme": "dark", "owner": "alice@x.test"}),     # A's marker inside B's session
+        R(1006, "B", "GET", "/api/me", 200, {"email": "bob@x.test", "id": 4712}),
+        # lowrole by header map; gets 2xx where B (higher) got 403
+        R(2000, "lowrole", "GET", "/api/admin/users", 200, {"users": []}, hdrs={"x-test-account": "lowrole"}),
+        # anon
+        R(3000, None, "GET", "/api/billing/42425", 401, {"error": "login"}),
+        R(3001, None, "GET", "/api/public/info", 200, {"v": 1}),
+    ]
+    res = analyse(recs, prof, top=50)
+    bad = 0
+
+    def check(name, ok, extra=""):
+        nonlocal bad
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f": {extra}" if extra and not ok else ""))
+    by = {r["cid"]: r["ident"] for r in recs}
+    check("identity: marker anchor + near propagation", by["2"] == "A" and by["8"] == "B" and by["14"] == "lowrole" and by["15"] == "anon", by)
+    m = {(x["method"], x["route"]): x["cells"] for x in res["matrix"]}
+    check("3 matrix: route x identity with status", m[("GET", "/api/admin/users")] == {"A": "200", "B": "403", "lowrole": "200"}
+          and m[("GET", "/api/orders/{id}")] == {"A": "200", "B": "200"}, m)
+    single = {x["route"] for x in res["leads"]["single_identity"]}
+    check("3 single_identity", "t.test/api/reports/{id}" in single and "t.test/api/orders/{id}" not in single, single)
+    ro = {x["route"]: x for x in res["leads"]["refused_only"]}
+    check("3 refused_only (B 403 + anon 401, replay as A/lowrole)", "t.test/api/billing/{id}" in ro and ro["t.test/api/billing/{id}"]["replay_as"] == ["A", "lowrole"], ro)
+    inv = [(x["lower"], x["higher"], x["route"]) for x in res["leads"]["inverted"]]
+    check("3 inverted: lowrole 2xx where B 403", ("lowrole", "B", "t.test/api/admin/users") in inv, inv)
+    check("3 replay hint carries method/route/identity/class", all(k in res["leads"]["inverted"][0] for k in ("method", "route", "replay_as", "example_cid", "authz_diff"))
+          and res["leads"]["inverted"][0]["coverage_class"] == "authz-B")
+    cm = res["leads"]["cross_marker"]
+    check("cross_marker: A marker in B session", len(cm) == 1 and cm[0]["marker_of"] == "A" and cm[0]["session_of"] == "B", cm)
+    fl = {(f["producer"], f["id_field"], f["consumer"], f["consumer_loc"]): f for f in res["flows"]}
+    k1 = ("t.test POST /api/orders", "order_id", "GET t.test/api/orders/{id}", "path[3]")
+    k2 = ("t.test POST /api/orders", "order_id", "POST t.test/api/invoices", "body:orderId")
+    check("4 triple producer->path consumer", k1 in fl and fl[k1]["identity"] == "A", list(fl))
+    check("4 triple producer->body consumer", k2 in fl and fl[k2]["coverage_class"] == "idor-flow", list(fl))
+    check("4 candidate marked: B used route but never with A's id", fl.get(k1, {}).get("candidate") and "B" in fl[k1]["others_never_sent"]
+          and fl[k1]["others_used_route"] == ["B"], fl.get(k1))
+    check("4 boolean 'paid' not treated as id", not any(f["id_field"] == "paid" for f in res["flows"]))
+    check("4 id echoed back to its own request is not a flow", not any(f["consumer"].endswith("/api/me") for f in res["flows"]))
+    # the other identity did send A's id: not a candidate
+    recs2 = recs + [R(1100, "B", "GET", "/api/orders/9f3c2a10-1111-4222-8333-444455556666", 404, {"e": 1})]
+    prof["window"] = 300
+    res2 = analyse(recs2, prof, top=50)
+    f2 = next(f for f in res2["flows"] if (f["producer"], f["id_field"], f["consumer"], f["consumer_loc"]) == k1)
+    check("4 triple not candidate for B once B sent A's id", "B" not in f2["others_never_sent"], f2)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        md, js = pathlib.Path(d) / "a.md", pathlib.Path(d) / "a.json"
+        write("selftest", md, js, res, {"window": 300, "limits": []})
+        txt, j = md.read_text(), json.loads(js.read_text())
+        check("5 md has both reports + classes", "## Report 1: routes" in txt and "## Report 2: object-flow" in txt and "idor-flow" in txt and "authz-B" in txt)
+        check("5 json machine-readable with leads and flows", set(j) >= {"meta", "matrix", "leads", "flows"} and j["flows"][0]["replay_as"])
+    check("url redaction of secret query params", safe_url("https://t.test/x?connectionToken=abc&id=5") == "https://t.test/x?connectionToken=<redacted>&id=5")
+    check("route collapsing (num, uuid, cuid)", route_of("/api/v2/7/x/cmwm1hwpb0140ad0eo2td1h1r") == "/api/v2/{id}/x/{id2}", route_of("/api/v2/7/x/cmwm1hwpb0140ad0eo2td1h1r"))
+    # performance: 20k synthetic records
+    big = []
+    for i in range(20000):
+        big.append(R(i, "A" if i % 2 else "B", "GET", f"/api/items/{100000 + i}", 200, {"id": 200000 + i, "child_id": 300000 + i}))
+    t1 = time.monotonic()
+    analyse(big, prof, top=50)
+    el = time.monotonic() - t1
+    check("perf: 20k records analysed < 10 s", el < 10, f"{el:.1f}s")
+    print(f"selftest: {'PASS' if not bad else str(bad) + ' FAILED'} ({time.monotonic() - t0:.1f} s, no Caido, no traffic)")
+    return 1 if bad else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("slug", nargs="?")
+    ap.add_argument("--since", help="only history from this day on (YYYY-MM-DD, UTC)")
+    ap.add_argument("--last", type=int, default=6000, help="read at most this many newest history entries (default 6000)")
+    ap.add_argument("--budget", type=int, default=25, help="seconds for reading Caido; stops with a LIMIT note (default 25)")
+    ap.add_argument("--body-limit", type=int, default=65536, help="bytes of each body read from Caido (default 65536)")
+    ap.add_argument("--window", type=int, default=None, help="seconds an anchored identity carries to nearby requests (default 300)")
+    ap.add_argument("--top", type=int, default=40, help="leads listed per kind (default 40; object-flow 3x)")
+    ap.add_argument("--profile", help="default engagements/<slug>/work/authz-profiles.json (literal values only; env: refs are ignored)")
+    ap.add_argument("--include-static", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="synthetic fixture, no Caido, no traffic")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest()
+    if not a.slug:
+        ap.error("slug required")
+    edir = ROOT / "engagements" / a.slug
+    if not (edir / "scope.yaml").exists():
+        sys.exit(f"access-gaps: {edir}/scope.yaml missing")
+    enf = AD.load_enforcer()
+    eng = enf.Engagement(a.slug, enf._load_yaml((edir / "scope.yaml").read_text()), {})
+    prof = load_idents(pathlib.Path(a.profile) if a.profile else edir / "work/authz-profiles.json")
+    prof["window"] = a.window or (json.loads((edir / "work/authz-profiles.json").read_text()).get("access_gaps", {}).get("window", 300)
+                                  if (edir / "work/authz-profiles.json").exists() else 300)
+    since = dt.date.fromisoformat(a.since) if a.since else None
+    recs, meta = fetch(a.slug, eng, since, a.last, a.body_limit, a.budget, a.include_static)
+    t1 = time.monotonic()
+    res = analyse(recs, prof, a.top)
+    meta.update(profile=prof["profile"], window=prof["window"], analyse_seconds=round(time.monotonic() - t1, 1), since=a.since)
+    meta["seconds"] = round(meta["seconds"] + meta["analyse_seconds"], 1)
+    out = edir / "work"
+    out.mkdir(exist_ok=True)
+    md, js = out / "access-gaps.md", out / "access-gaps.json"
+    write(a.slug, md, js, res, meta)
+    for n in meta["limits"]:
+        warn(n)
+    s = res["stats"]
+    print(f"{md}\n{js}\n{s['requests']} requests, {s['routes']} routes, identities {s['by_identity']}, leads {res['lead_totals']}, "
+          f"flow candidates {res['flow_totals']['candidates']}/{res['flow_totals']['triples']}, {meta['seconds']} s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

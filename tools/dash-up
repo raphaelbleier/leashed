@@ -1,0 +1,39 @@
+#!/bin/bash
+# Idempotent background start of the local dashboard (127.0.0.1:8787). Returns fast; always exits 0.
+# flock serialises concurrent starts; "up" = pid alive AND our serve process AND port answers.
+# serve writes the pidfile itself, only after a successful bind.   dash-up stop  -> stops it.
+D=${LEASHED_DATA:-./data}/dash
+PIDF=$D/dash.pid
+PORT=8787
+mkdir -p "$D" 2>/dev/null || exit 0
+exec 9>"$D/dash.lock" || exit 0
+flock -w 8 9 || { echo "bb dash: lock busy"; exit 0; }
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+answers() { python3 -c "import socket;socket.create_connection(('127.0.0.1',$PORT),0.3).close()" 2>/dev/null; }
+ours() {  # $1 pid: alive and a 'tools/dash serve' process
+  [ -n "$1" ] && kill -0 "$1" 2>/dev/null && tr '\0' ' ' < /proc/"$1"/cmdline 2>/dev/null | grep -q 'tools/dash.* serve'
+}
+PID=$(cat "$PIDF" 2>/dev/null)
+if [ "$1" = stop ]; then
+  if ours "$PID"; then kill "$PID"; echo "bb dash: stopped"; else
+    P=$(pgrep -f 'tools/dash serve' | head -1); [ -n "$P" ] && kill "$P" && echo "bb dash: stopped (by name)" || echo "bb dash: not running"
+  fi
+  rm -f "$PIDF"; exit 0
+fi
+if ours "$PID" && answers; then
+  echo "bb dash: up http://127.0.0.1:$PORT/"; exit 0
+fi
+if answers; then  # port taken: adopt our own live serve process, never spawn a doomed one
+  P=$(pgrep -f 'tools/dash serve' | head -1)
+  if ours "$P"; then echo "$P" > "$PIDF"; echo "bb dash: up http://127.0.0.1:$PORT/"
+  else echo "bb dash: port $PORT in use by another process (not started)"; fi
+  exit 0
+fi
+ours "$PID" && kill "$PID" 2>/dev/null   # alive but not answering: replace
+rm -f "$PIDF"
+LEASHED_DASH_PIDFILE="$PIDF" setsid nohup python3 -B "$ROOT/tools/dash" serve >>"$D/dash.log" 9>&- 2>&1 < /dev/null &
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if answers; then echo "bb dash: started http://127.0.0.1:$PORT/"; exit 0; fi
+  sleep 0.2
+done
+echo "bb dash: start requested (see $D/dash.log)"; exit 0

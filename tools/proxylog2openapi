@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Proxylog -> OpenAPI 3.0 spec (observed endpoints, methods, status codes), offline.
+
+Reads proxylog jsonl files (one line per request/response/block; no headers or bodies),
+keeps `ev: response` lines of one engagement and/or matching hosts, replaces numeric / UUID /
+long-hex path segments (a 1-2 digit first segment is an API version and stays) with {id}, {id2}... and writes an OpenAPI spec. Feed it to
+`tools/authz-diff --spec FILE` as the endpoint list.
+
+Engine: Arkptz/mitm2openapi (Rust, release binary, sha256 pinned below). The proxylog is first
+turned into a HAR 1.2 (one entry per distinct method + templated path + status), the {id}
+templates are written to the templates file `generate` expects (no `discover` step: it only lists
+literal paths), and `generate` builds the per-origin spec. The binary does file in / file out
+only (no network code linked, verified with ldd/strings) and is run with an empty environment
+(no proxy vars) in a temp dir. `--engine builtin` skips it and builds the same spec in stdlib
+Python (status codes only, no schemas; the proxylog has no bodies anyway).
+
+Several hosts -> one spec: top-level `servers` lists every origin and each operation carries
+its own `servers` (the origins it was seen on). Output format follows the -o suffix (.json =
+JSON, anything else YAML; stdout = YAML). Never sends traffic.
+
+Examples:
+  tools/proxylog2openapi --engagement ywh-example --host 'manager.*' -o work/openapi.yaml
+  tools/proxylog2openapi --host api.example.com --since 2026-11-18 --engine builtin
+"""
+import argparse, datetime as dt, fnmatch, glob, hashlib, json, os, pathlib, re, subprocess, sys, tempfile
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+from urllib.parse import urlsplit, parse_qsl
+
+LOGDIR = pathlib.Path(os.environ.get("LEASHED_PROXYLOG", (LEASHED_DATA + "/proxylog")))
+BIN = pathlib.Path(os.environ.get("MITM2OPENAPI", (LEASHED_DATA + "/bin/mitm2openapi-0.8.0")))
+BIN_SHA256 = "d732aa95eaa5ee34a9326a2e94d0702edc75f40eeedbb9a6a9ed7fec0bca72b5"  # v0.8.0 x86_64-unknown-linux-gnu (v0.8.1 ships no binaries)
+METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+STATIC = re.compile(r"\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|txt)$", re.I)
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+NUM = re.compile(r"^\d+$")
+HEX = re.compile(r"^[0-9a-f]{16,64}$", re.I)
+
+
+def template_path(path):
+    """/a/123/b/<uuid>/c -> /a/{id}/b/{id2}/c ; other segments are kept verbatim."""
+    out, n = [], 0
+    for i, seg in enumerate((path or "/").split("/")):
+        if i == 1 and re.fullmatch(r"\d{1,2}", seg):
+            out.append(seg)  # API version prefix (/1/..., /2/...), not an object id
+            continue
+        if seg and (NUM.match(seg) or UUID.match(seg) or HEX.match(seg)):
+            n += 1
+            seg = "{id}" if n == 1 else f"{{id{n}}}"
+        out.append(seg)
+    return "/".join(out) or "/"
+
+
+def read_events(files, engagements, hosts, since, with_support, include_static):
+    """-> {origin: {(method, templated path): {"status": set, "query": {name: sample}, "sample": url}}}"""
+    data, seen = {}, 0
+    for f in files:
+        for line in open(f, errors="replace"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("ev") != "response" or not e.get("status"):
+                continue
+            eng = e.get("engagement") or ""
+            if engagements and eng not in engagements and not (with_support and eng.startswith("support:") and eng[8:] in engagements):
+                continue
+            if since and (e.get("ts") or "")[:10] < since:
+                continue
+            u = urlsplit(e.get("url") or "")
+            host = (u.hostname or "").lower()
+            if not host or hosts and not any(fnmatch.fnmatchcase(host, h) for h in hosts):
+                continue
+            if not include_static and STATIC.search(u.path or ""):
+                continue
+            origin = f"{u.scheme}://{u.netloc.lower()}"
+            key = ((e.get("method") or "GET").lower(), template_path(u.path))
+            if key[0] not in METHODS:
+                continue
+            ent = data.setdefault(origin, {}).setdefault(key, {"status": set(), "query": {}, "sample": e["url"]})
+            ent["status"].add(int(e["status"]))
+            for k, v in parse_qsl(u.query, keep_blank_values=True):
+                ent["query"].setdefault(k, v)
+            seen += 1
+    return data, seen
+
+
+def to_har(ops):
+    """One HAR entry per (method, template, status); the concrete sample URL stands in for the template."""
+    entries = []
+    for (method, tpl), ent in sorted(ops.items()):
+        u = urlsplit(ent["sample"])
+        for st in sorted(ent["status"]):
+            entries.append({"startedDateTime": "2026-01-01T00:00:00Z", "time": 0,
+                            "request": {"method": method.upper(), "url": ent["sample"], "httpVersion": "HTTP/1.1", "headers": [],
+                                        "queryString": [{"name": k, "value": v} for k, v in ent["query"].items()],
+                                        "cookies": [], "headersSize": -1, "bodySize": 0},
+                            "response": {"status": st, "statusText": "", "httpVersion": "HTTP/1.1", "headers": [], "cookies": [],
+                                         "content": {"size": 0, "mimeType": "application/octet-stream"}, "redirectURL": "",
+                                         "headersSize": -1, "bodySize": -1},
+                            "cache": {}, "timings": {"send": 0, "wait": 0, "receive": 0}})
+    return {"log": {"version": "1.2", "creator": {"name": "proxylog2openapi", "version": "1"}, "entries": entries}}
+
+
+def builtin_spec(origin, ops):
+    paths = {}
+    for (method, tpl), ent in sorted(ops.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        item = paths.setdefault(tpl, {})
+        params = [{"in": "path", "name": n, "required": True, "schema": {"type": "string"}} for n in re.findall(r"\{([^}]+)\}", tpl)]
+        params += [{"in": "query", "name": k, "schema": {"type": "string"}} for k in ent["query"]]
+        op = {"summary": f"{method.upper()} {tpl}", "responses": {str(s): {"description": ""} for s in sorted(ent["status"])}}
+        if params:
+            op["parameters"] = params
+        item[method] = op
+    return {"openapi": "3.0.3", "info": {"title": f"{urlsplit(origin).netloc} API", "version": "1.0.0"}, "servers": [{"url": origin}], "paths": paths}
+
+
+def check_bin():
+    if not BIN.is_file():
+        sys.exit(f"proxylog2openapi: {BIN} missing (use --engine builtin)")
+    if hashlib.sha256(BIN.read_bytes()).hexdigest() != BIN_SHA256:
+        sys.exit(f"proxylog2openapi: {BIN} sha256 mismatch, refusing to run it")
+
+
+def mitm_spec(origin, ops, tmp, n):
+    har, tpl, out = (pathlib.Path(tmp) / f"{n}.{x}" for x in ("har", "tpl.yaml", "spec.yaml"))
+    har.write_text(json.dumps(to_har(ops)))
+    tpl.write_text("x-path-templates:\n" + "".join(f"- {json.dumps(t)}\n" for t in sorted({t for _, t in ops})))
+    p = subprocess.run([str(BIN), "generate", "-i", str(har), "-t", str(tpl), "-o", str(out), "-p", origin,
+                        "--format", "har", "--skip-options"], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, cwd=tmp)
+    if p.returncode or not out.exists():
+        sys.exit(f"proxylog2openapi: mitm2openapi failed for {origin}: {(p.stderr or p.stdout)[-400:]}")
+    import yaml
+    return yaml.safe_load(out.read_text())
+
+
+def merge(specs):
+    """specs: [(origin, spec)] -> one spec. Several origins: every operation carries its own `servers`."""
+    if len(specs) == 1:
+        return specs[0][1]
+    first = specs[0][1]
+    paths = {}
+    for origin, s in specs:
+        for path, item in (s.get("paths") or {}).items():
+            for method, op in item.items():
+                if method not in METHODS:
+                    continue
+                cur = paths.setdefault(path, {}).get(method)
+                if cur is None:
+                    op = dict(op)
+                    op["servers"] = [{"url": origin}]
+                    paths[path][method] = op
+                else:
+                    cur["servers"].append({"url": origin})
+                    cur["responses"].update({k: v for k, v in op.get("responses", {}).items() if k not in cur["responses"]})
+    return {"openapi": first.get("openapi", "3.0.3"), "info": {"title": "proxylog API (" + ", ".join(o for o, _ in specs) + ")", "version": "1.0.0"},
+            "servers": [{"url": o} for o, _ in specs], "paths": paths}
+
+
+def selftest():
+    bad = 0
+    for got, want in ((template_path("/v3/2553725/users/3377251/details"), "/v3/{id}/users/{id2}/details"),
+                      (template_path("/a/123e4567-e89b-12d3-a456-426614174000"), "/a/{id}"),
+                      (template_path("/f/0123456789abcdef0123"), "/f/{id}"), (template_path("/v3/ng/app2"), "/v3/ng/app2"),
+                      (template_path("/2/drive/55/files/7"), "/2/drive/{id}/files/{id2}"), (template_path("/5500/x"), "/{id}/x"),
+                      (template_path(""), "/"), (template_path("/x/"), "/x/")):
+        ok = got == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {got}" + ("" if ok else f" want {want}"))
+    print("selftest:", "PASS" if not bad else f"{bad} FAILED")
+    return 1 if bad else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="*", help="proxylog files (default: all proxy-*.jsonl in the proxylog dir)")
+    ap.add_argument("--host", action="append", default=[], help="hostname glob, repeatable (e.g. 'api.*')")
+    ap.add_argument("--engagement", action="append", default=[], help="engagement slug, repeatable")
+    ap.add_argument("--with-support", action="store_true", help="also take `support:<slug>` lines of the given engagements")
+    ap.add_argument("--since", help="first day YYYY-MM-DD (by log timestamp)")
+    ap.add_argument("--include-static", action="store_true", help="also .js/.css/images/fonts")
+    ap.add_argument("--engine", choices=("auto", "mitm2openapi", "builtin"), default="auto")
+    ap.add_argument("-o", "--output", help="spec file (.json = JSON, else YAML); default stdout (YAML)")
+    ap.add_argument("--selftest", action="store_true", help="offline templating tests")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest()
+    if not (a.host or a.engagement):
+        ap.error("--host and/or --engagement required")
+    if a.since:
+        dt.date.fromisoformat(a.since)
+    files = a.files or sorted(glob.glob(str(LOGDIR / "proxy-*.jsonl")))
+    data, seen = read_events(files, set(a.engagement), [h.lower() for h in a.host], a.since, a.with_support, a.include_static)
+    if not data:
+        sys.exit("proxylog2openapi: no matching response lines")
+    engine = a.engine
+    if engine == "auto":
+        engine = "mitm2openapi" if BIN.is_file() else "builtin"
+    with tempfile.TemporaryDirectory(prefix="pl2oa-") as tmp:
+        if engine == "mitm2openapi":
+            check_bin()
+        specs = [(o, mitm_spec(o, ops, tmp, i) if engine == "mitm2openapi" else builtin_spec(o, ops))
+                 for i, (o, ops) in enumerate(sorted(data.items()))]
+    spec = merge(specs)
+    n_ops = sum(1 for it in spec["paths"].values() for m in it if m in METHODS)
+    if a.output and a.output.endswith(".json"):
+        text = json.dumps(spec, indent=1) + "\n"
+    else:
+        try:
+            import yaml
+            text = yaml.safe_dump(spec, sort_keys=False, width=200)
+        except ImportError:
+            text = json.dumps(spec, indent=1) + "\n"  # JSON is valid YAML
+    if a.output:
+        pathlib.Path(a.output).write_text(text)
+    else:
+        sys.stdout.write(text)
+    print(f"proxylog2openapi: {seen} responses, {len(data)} origin(s), {len(spec['paths'])} paths, {n_ops} operations, engine {engine}"
+          + (f" -> {a.output}" if a.output else ""), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

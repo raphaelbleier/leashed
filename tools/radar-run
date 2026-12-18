@@ -1,0 +1,8 @@
+#!/bin/sh
+# radar-run: cron / systemd-timer entry point for tools/radar. Logs to ${LEASHED_DATA:-./data}/radar/run.log.
+# Runs the full radar (git pull of bounty-targets-data included); exit code is radar's. No target traffic.
+cd "$(dirname "$0")/.." || exit 1
+LOG=${LEASHED_DATA:-./data}/radar/run.log
+mkdir -p "$(dirname "$LOG")"
+{ echo "=== $(date -u +%FT%TZ)"; PATH="$PATH:$HOME/.local/bin:/usr/local/bin" tools/radar "$@"; echo "rc=$?"; } >> "$LOG" 2>&1
+tail -3 "$LOG"

@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Headless A/B/lowrole/anon authz replay over the proxylog (Autorize-like).
+
+Takes the engagement's requests, either from the proxylog (--source proxylog, default:
+method + URL only) or from Caido history (--source caido, via the caido-mcp-server binary, LEASHED_CAIDO_MCP: original
+headers and body kept, only auth/identity headers swapped), builds each one once per
+identity from work/authz-profiles.json,
+sends it through the chain (docker exec bb-toolbox curl -> Caido -> enforcer -> VPN),
+compares every identity against a fresh baseline from A and writes a verdict table.
+
+Verdicts (heuristics ported from github.com/su6osec/authdiff, stricter):
+  LIKELY_BOLA   another identity gets A's object (A marker leaks, or object id + near-identical body)
+  MISSING_AUTH  anon gets it
+  ENFORCED      401/403, login redirect, error-in-200, 404 on object, own data or divergent body
+  INCONCLUSIVE  everything else; preferred over a false positive
+
+--spec FILE (OpenAPI 3.x, e.g. from tools/proxylog2openapi) makes the spec's operations the endpoint list:
+each concrete request from the source is matched to a path template, one representative per operation
+is kept, requests matching no operation are dropped, and operations without any concrete sample are
+listed as UNSAMPLED (stderr, report). Scope checks and the safety rules below still apply to every pick.
+
+Safety: GET/HEAD only unless --allow-writes AND engagements/<slug>/work/authz-allow-writes
+exists. Stops on any enforcer block (X-BB-Enforcer: out of scope / rate limit), a target 429,
+a WAF/bot challenge, or 3 consecutive failed baselines. Secrets from the profile are
+redacted from every output.
+"""
+import argparse, datetime as dt, importlib.util, json, os, pathlib, re, subprocess, sys, threading, time
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+from urllib.parse import urlsplit, parse_qsl
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+LOGDIR = pathlib.Path(os.environ.get("LEASHED_PROXYLOG", (LEASHED_DATA + "/proxylog")))
+PROXY = "http://127.0.0.1:8080"  # Caido, inside bb-toolbox's network namespace
+SAFE = {"GET", "HEAD"}
+STATIC = re.compile(r"\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|txt)$", re.I)
+
+# ---------- heuristics (authdiff ports) ----------
+ERROR_WORDS = re.compile(r"\b(unauthori[sz]ed|access denied|forbidden|not allowed|authentication required|invalid token|"
+                         r"session expired|permission denied|not authori[sz]ed|login required|not logged in)\b", re.I)
+LOGIN_PATH = re.compile(r"(login|signin|sign-in|sign_in|authenticate|oauth|/auth\b|/sso\b|saml)", re.I)
+SPA = re.compile(r"""(<div\s+id=["'](root|app|__next)["']\s*>|<app-root\b|<script[^>]+src=["'][^"']*(bundle|chunk|main|vendor|app)[.-][^"']*\.js["'])""", re.I)
+WAF = re.compile(r"(Just a moment\.\.\.|cf-chl-|Attention Required! \| Cloudflare|captcha-delivery|_Incapsula_Resource|"
+                 r"px-captcha|Request unsuccessful\. Incapsula|akamai.*Access Denied.*Reference)", re.I)
+VOLATILE_KEY = re.compile(r"(?i)^(csrf.*|.*xsrf.*|.*nonce.*|_?token|authenticity_token|__requestverificationtoken|"
+                          r"timestamp|time|ts|created_?at|updated_?at|date|now|server_?time|expires?(_?at|_?in)?|"
+                          r"req_?id|request_?id|trace_?id|span_?id|correlation_?id|session_?id)$")
+ISO = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+EPOCH = re.compile(r"\b1[5-9]\d{8}(?:\d{3})?\b")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+NUM = re.compile(r"^\d{1,12}$")
+HEX = re.compile(r"^[0-9a-f]{16,64}$", re.I)
+ID_NAME = re.compile(r"(?i)(id|uuid|guid|account|basket|cart|order|user|doc|item|profile|invoice|record|msg|message|file|org|team|project|workspace|tenant)")
+TOKEN = re.compile(r"[^a-z0-9_]+")
+
+
+def object_ids(url, body=None):
+    """Object identifiers in path segments, id-like query params and id-like JSON body keys (authdiff IdentifierDetector)."""
+    u = urlsplit(url)
+    out = []
+    j = parse_json(body) if body else None
+    if isinstance(j, dict):
+        for k, v in flatten(j).items():
+            leaf, v = k.rsplit(".", 1)[-1], v.strip('"')
+            if ID_NAME.search(leaf) and (UUID.match(v) or NUM.match(v) or HEX.match(v)):
+                out.append(f"body:{k}={v}")
+    for seg in u.path.split("/"):
+        if UUID.match(seg) or NUM.match(seg) or HEX.match(seg):
+            out.append("path:" + seg)
+    for k, v in parse_qsl(u.query, keep_blank_values=True):
+        if UUID.match(v) or (ID_NAME.search(k) and (NUM.match(v) or HEX.match(v) or len(v) >= 6)):
+            out.append(f"q:{k}={v}")
+    return out
+
+
+def parse_json(body):
+    t = (body or "").strip()
+    if t[:1] in "{[" and t[-1:] in "}]":
+        try:
+            return json.loads(t)
+        except ValueError:
+            return None
+    return None
+
+
+def clean(node):
+    if isinstance(node, dict):
+        return {k: "<V>" if VOLATILE_KEY.match(k) else clean(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [clean(v) for v in node]
+    if isinstance(node, str) and ISO.fullmatch(node.strip()):
+        return "<TS>"
+    return node
+
+
+def flatten(node, prefix="", out=None):
+    out = {} if out is None else out
+    if isinstance(node, dict):
+        for k, v in node.items():
+            flatten(v, f"{prefix}.{k}" if prefix else k, out)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            flatten(v, f"{prefix}[{i}]", out)
+    else:
+        out[prefix] = json.dumps(node)
+    return out
+
+
+def norm_text(t):
+    return re.sub(r"\s+", " ", EPOCH.sub("<E>", ISO.sub("<TS>", t or ""))).strip()
+
+
+def similarity(a_body, b_body):
+    """-> (similarity 0..1, json key overlap or None). JSON: 0.4 key Jaccard + 0.6 value match; text: token Jaccard."""
+    ja, jb = parse_json(a_body), parse_json(b_body)
+    if ja is not None and jb is not None:
+        fa, fb = flatten(clean(ja)), flatten(clean(jb))
+        if not fa and not fb:
+            return 1.0, 1.0
+        if not fa or not fb:
+            return 0.0, 0.0
+        shared = fa.keys() & fb.keys()
+        keys = len(shared) / len(fa.keys() | fb.keys())
+        vals = sum(fa[k] == fb[k] for k in shared) / len(shared) if shared else 0.0
+        return 0.4 * keys + 0.6 * vals, keys
+    na, nb = norm_text(a_body), norm_text(b_body)
+    if na == nb:
+        return 1.0, None
+    ta, tb = set(TOKEN.split(na.lower())) - {""}, set(TOKEN.split(nb.lower())) - {""}
+    if not ta or not tb:
+        return 0.0, None
+    return len(ta & tb) / len(ta | tb), None
+
+
+def len_ratio(a, b):
+    la, lb = len(a or ""), len(b or "")
+    return 1.0 if la == lb == 0 else min(la, lb) / max(la, lb)
+
+
+def error_in_200(r):
+    if not (200 <= r["status"] < 300):
+        return False
+    body = (r["body"] or "").strip()
+    j = parse_json(body)
+    if isinstance(j, dict):
+        if any(k in j for k in ("error", "errors", "errorCode", "errorMessage", "error_code")) and not j.get("data"):
+            return True
+        if str(j.get("status", "")).lower() in ("error", "fail", "failed", "unauthorized", "forbidden"):
+            return True
+        if j.get("success") is False or j.get("ok") is False:
+            return True
+    return len(body) < 1500 and bool(ERROR_WORDS.search(body))
+
+
+def login_redirect(r):
+    return 300 <= r["status"] < 400 and bool(LOGIN_PATH.search(r["headers"].get("location", "")))
+
+
+def spa_shell(r):
+    body = (r["body"] or "").lstrip()[:200000]
+    html = "text/html" in r["headers"].get("content-type", "") or body[:15].lower().startswith(("<!doctype html", "<html"))
+    return html and bool(SPA.search(body))
+
+
+def markers_in(body, markers, url):
+    """Markers found in body, ignoring ones that are just reflected from the URL."""
+    b, u = (body or "").lower(), url.lower()
+    return [m for m in markers if m and m.lower() in b and m.lower() not in u]
+
+
+def classify(url, base, other, ident, is_anon, markers_a, markers_x, anon_resp=None, body=None):
+    """-> dict(verdict, reason, sim, keys, lenr). base/other: response dicts; body: replayed request body."""
+    ids = object_ids(url, body)
+    url = url + " " + (body or "")  # markers echoed from the request itself don't count
+    res = {"sim": None, "keys": None, "lenr": None}
+    IN, EN = "INCONCLUSIVE", "ENFORCED"
+    hit = "MISSING_AUTH" if is_anon else "LIKELY_BOLA"
+
+    def out(v, why):
+        res.update(verdict=v, reason=why)
+        return res
+    if base.get("error"):
+        return out(IN, "baseline error: " + base["error"])
+    if not (200 <= base["status"] < 300):
+        return out(IN, f"baseline A got {base['status']}")
+    if error_in_200(base):
+        return out(IN, "baseline A got an error body")
+    if other.get("error"):
+        return out(IN, f"{ident} transport error: {other['error']}")
+    if login_redirect(other):
+        return out(EN, f"{ident} redirected to login")
+    if other["status"] in (401, 403):
+        return out(EN, f"{ident} got {other['status']}")
+    if other["status"] in (404, 410):
+        return out(EN if ids else IN, f"{ident} got {other['status']}" + ("" if ids else " (no object id)"))
+    if not (200 <= other["status"] < 300):
+        return out(IN, f"{ident} got {other['status']}")
+    if error_in_200(other):
+        return out(EN, f"{ident} got {other['status']} with error body")
+    if spa_shell(base) or spa_shell(other):
+        return out(IN, "SPA HTML shell, not an API response")
+    sim, keys = similarity(base["body"], other["body"])
+    res.update(sim=round(sim, 3), keys=None if keys is None else round(keys, 3), lenr=round(len_ratio(base["body"], other["body"]), 3))
+    leaked = markers_in(other["body"], markers_a, url)
+    if leaked and markers_in(base["body"], leaked, url):
+        return out(hit, f"A marker(s) in {ident} response: {len(leaked)}")
+    own = markers_in(other["body"], markers_x, url)
+    if own:
+        return out(EN, f"{ident} sees its own data (own marker present, no A marker)")
+    if not is_anon and anon_resp is not None and not anon_resp.get("error") and 200 <= anon_resp["status"] < 300 \
+            and not error_in_200(anon_resp) and similarity(base["body"], anon_resp["body"])[0] >= 0.85:
+        return out(IN, "anon gets the same response: public endpoint or MISSING_AUTH (see anon row)")
+    if sim >= 0.85:
+        if ids:
+            return out(hit, f"object id {ids[0]} and near-identical body (sim {sim:.2f})")
+        return out(IN, f"similar body (sim {sim:.2f}) but no object id: self/public endpoint?")
+    if sim < 0.35:
+        return out(EN, f"divergent body (sim {sim:.2f})")
+    return out(IN, f"ambiguous similarity {sim:.2f}")
+
+
+# ---------- engagement, profile, log ----------
+def load_enforcer():
+    spec = importlib.util.spec_from_file_location("bb_enforcer", ROOT / "tools/enforcer/enforcer.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # read-only reuse of the scope matcher; no mitmproxy import at top level
+    return mod
+
+
+def read_env(path):
+    env = {}
+    for line in pathlib.Path(path).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip().removeprefix("export ").strip()] = v.strip().strip("'\"")
+    return env
+
+
+def load_profile(path):
+    """Resolve env:NAME references from secrets_file. Returns (identities, baseline, secrets)."""
+    prof = json.loads(pathlib.Path(path).read_text())
+    env = read_env(ROOT / prof["secrets_file"]) if prof.get("secrets_file") else {}
+    secrets = {}
+
+    def res(v, who):
+        def sub(m):
+            if m.group(1) not in env:
+                sys.exit(f"authz-diff: {m.group(1)} not in secrets_file")
+            secrets[env[m.group(1)]] = who
+            return env[m.group(1)]
+        return re.sub(r"env:([A-Za-z_][A-Za-z0-9_]*)", sub, str(v))
+    idents = {}
+    for name, d in prof["identities"].items():
+        d = d or {}
+        hdrs = {k: res(v, name) for k, v in (d.get("headers") or {}).items()}
+        cookies = {k: res(v, name) for k, v in (d.get("cookies") or {}).items()}
+        if cookies:
+            hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        if d.get("strip") or name == "anon":
+            hdrs = {}
+        for v in hdrs.values():  # literal values in the profile are secrets too
+            secrets.setdefault(v, name)
+        for v in cookies.values():
+            secrets.setdefault(v, name)
+        idents[name] = {"headers": hdrs, "markers": [res(m, name) for m in d.get("markers") or []],
+                        "anon": bool(d.get("strip") or name == "anon")}
+    base = prof.get("baseline", "A")
+    if base not in idents:
+        sys.exit(f"authz-diff: baseline {base} not in identities")
+    return idents, base, {k: v for k, v in secrets.items() if len(k) >= 4}, prof.get("strip_headers") or []
+
+
+def redactor(secrets):
+    items = sorted(secrets.items(), key=lambda kv: -len(kv[0]))
+
+    def red(s):
+        s = str(s)
+        for val, who in items:
+            s = s.replace(val, f"<REDACTED:{who}>")
+        return s
+    return red
+
+
+def days(frm, to):
+    d = frm
+    while d <= to:
+        yield d
+        d += dt.timedelta(days=1)
+
+
+def candidates(slug, eng, frm, to, url_re, ex_re, any_status, include_static):
+    seen, out = set(), []
+    for d in days(frm, to):
+        f = LOGDIR / f"proxy-{d.isoformat()}.jsonl"
+        if not f.exists():
+            continue
+        for line in f.open(errors="replace"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("ev") != "response" or e.get("engagement") != slug:
+                continue
+            url, method = e.get("url", ""), (e.get("method") or "GET").upper()
+            if not any_status and not (200 <= int(e.get("status") or 0) < 400):
+                continue
+            u = urlsplit(url)
+            host = (u.hostname or "").lower()
+            if not eng.score(host) or eng.path_blocked(host, u.path or "/"):
+                continue
+            if not include_static and STATIC.search(u.path or ""):
+                continue
+            if url_re and not url_re.search(url) or ex_re and ex_re.search(url):
+                continue
+            if (method, url) in seen:
+                continue
+            seen.add((method, url))
+            out.append({"method": method, "url": url, "logged_status": e.get("status"), "ts": e.get("ts")})
+    return out
+
+
+# ---------- OpenAPI spec as endpoint list ----------
+HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+
+
+def load_spec(path, enf):
+    """OpenAPI 3.x file (YAML or JSON) -> operations [{method, tpl, re, hosts}], most specific template first.
+    hosts: {(hostname, path prefix)} from operation / path item / top-level servers, or None = any host."""
+    spec = enf._load_yaml(pathlib.Path(path).read_text())
+    if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+        sys.exit(f"authz-diff: {path}: not an OpenAPI spec (no paths)")
+
+    def hosts_of(*levels):
+        for servers in levels:
+            if servers:
+                out = set()
+                for sv in servers:
+                    u = urlsplit(str(sv.get("url", "")))
+                    out.add(((u.hostname or "").lower(), u.path.rstrip("/")))
+                return out
+        return None
+    ops = []
+    for tpl, item in spec["paths"].items():
+        for method, op in (item or {}).items():
+            if method.lower() not in HTTP_METHODS:
+                continue
+            rx = "".join("[^/]+" if part.startswith("{") else re.escape(part) for part in re.split(r"(\{[^}]+\})", tpl) if part)
+            ops.append({"method": method.upper(), "tpl": tpl, "re": re.compile(rx + r"/?$" if not tpl.endswith("/") else rx + "$"),
+                        "hosts": hosts_of((op or {}).get("servers"), item.get("servers"), spec.get("servers"))})
+    ops.sort(key=lambda o: (o["tpl"].count("{"), -len(o["tpl"])))
+    return ops
+
+
+def apply_spec(cands, ops):
+    """-> (one representative candidate per operation, UNSAMPLED operations, count of requests matching no operation)"""
+    chosen, dropped = {}, 0
+    for c in cands:
+        u = urlsplit(c["url"])
+        host = (u.hostname or "").lower()
+        hit = None
+        for i, o in enumerate(ops):
+            if o["method"] != c["method"]:
+                continue
+            for h, prefix in (o["hosts"] or {(host, "")}):
+                if h == host and (u.path or "/").startswith(prefix or "/") and o["re"].match((u.path or "/")[len(prefix):] or "/"):
+                    hit = i
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            dropped += 1
+        elif hit not in chosen:
+            c["spec_op"] = f"{ops[hit]['method']} {ops[hit]['tpl']}"
+            chosen[hit] = c
+    return list(chosen.values()), [f"{o['method']} {o['tpl']}" for i, o in enumerate(ops) if i not in chosen], dropped
+
+
+# ---------- Caido history source (MCP over stdio) ----------
+class Mcp:
+    """Minimal JSON-RPC line client for caido-mcp-server (history toolset only)."""
+
+    def __init__(self, timeout=60):
+        env = dict(os.environ, CAIDO_URL=os.environ.get("CAIDO_URL", PROXY))
+        self.p = subprocess.Popen([os.environ.get("LEASHED_CAIDO_MCP", "caido-mcp-server"), "serve", "--toolsets", "history", "--compact"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        self.timeout, self.n = timeout, 0
+        self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": TAG, "version": "1"}})
+        self.rpc("notifications/initialized", {}, notify=True)
+
+    def rpc(self, method, params, notify=False):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            self.n += 1
+            msg["id"] = self.n
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+        if notify:
+            return None
+        timer = threading.Timer(self.timeout, self.p.kill)
+        timer.start()
+        try:
+            while True:
+                line = self.p.stdout.readline()
+                if not line:
+                    sys.exit("authz-diff: caido-mcp closed the connection (Caido down or logged out?)")
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("id") == self.n:
+                    break
+        finally:
+            timer.cancel()
+        if "error" in d:
+            sys.exit(f"authz-diff: caido-mcp {method}: {d['error']}")
+        return d["result"]
+
+    def call(self, name, args):
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        if r.get("isError"):
+            sys.exit(f"authz-diff: {name}: {r['content'][0]['text'][:300] if r.get('content') else r}")
+        return r.get("structuredContent") or json.loads(r["content"][0]["text"])
+
+    def close(self):
+        self.p.stdin.close()
+        try:
+            self.p.wait(5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+
+
+def hq(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def caido_query(eng, frm, extra):
+    hosts = []
+    for h, _ in eng.in_scope:
+        if "/" in h:
+            continue  # CIDR: left to the client-side scope check
+        hosts.append(f"req.host.cont:{hq(h[2:])}" if h.startswith("*.") else
+                     f"req.host.cont:{hq(h.replace('*', ''))}" if "*" in h else f"req.host.eq:{hq(h)}")
+    parts = [f"req.raw.ncont:{hq(TAG)}"]
+    if hosts:
+        parts.append("(" + " or ".join(hosts) + ")")
+    if frm:
+        parts.append(f"req.created_at.gte:{hq(frm.isoformat() + 'T00:00:00Z')}")
+    if extra:
+        parts.append(f"({extra})")
+    return " and ".join(parts)
+
+
+def caido_candidates(mcp, eng, httpql, last, url_re, ex_re, any_status, include_static):
+    """Newest-first listing of Caido history, same filters as the proxylog source, deduped by method+URL."""
+    seen, out, after, scanned = set(), [], None, 0
+    while scanned < last:
+        args = {"httpql": httpql, "limit": min(100, last - scanned), "order": "desc"}
+        if after:
+            args["after"] = after
+        page = mcp.call("caido_list_requests", args)
+        reqs = page.get("requests") or []
+        scanned += len(reqs)
+        for r in reqs:
+            url, method, st = r.get("url", ""), (r.get("method") or "GET").upper(), r.get("statusCode") or 0
+            if not any_status and not (200 <= int(st) < 400):
+                continue
+            u = urlsplit(url)
+            host = (u.hostname or "").lower()
+            if not eng.score(host) or eng.path_blocked(host, u.path or "/"):
+                continue
+            if not include_static and STATIC.search(u.path or ""):
+                continue
+            if url_re and not url_re.search(url) or ex_re and ex_re.search(url):
+                continue
+            if (method, url) in seen:
+                continue
+            seen.add((method, url))
+            out.append({"method": method, "url": url, "logged_status": st, "caido_id": r["id"]})
+        after = page.get("nextCursor")
+        if not page.get("hasMore") or not after or not reqs:
+            break
+    return out
+
+
+def caido_fetch(mcp, cands):
+    """Attach original headers and body to each candidate. Drops ones whose body is truncated or binary."""
+    keep = []
+    for i in range(0, len(cands), 20):
+        chunk = cands[i:i + 20]
+        res = mcp.call("caido_get_request", {"ids": [c["caido_id"] for c in chunk],
+                                             "include": ["requestHeaders", "requestBody"], "bodyLimit": 1048576})
+        by_id = {r["id"]: r for r in (res.get("requests") or [res])}
+        for c in chunk:
+            req = (by_id.get(c["caido_id"]) or {}).get("request")
+            if not req:
+                print(f"authz-diff: caido id {c['caido_id']} not readable, skipped", file=sys.stderr)
+                continue
+            hdrs = [(h["name"], h["value"]) for h in req.get("headers") or []]
+            if any(k.lower() == "user-agent" and TAG in v for k, v in hdrs):
+                continue  # our own replay
+            body = req.get("body") or ""
+            size = req.get("bodySize") or (req.get("fingerprint") or {}).get("bodySize") or 0
+            if size and (len(body.encode()) < size or "\x00" in body):
+                print(f"authz-diff: {c['method']} {c['url']}: body truncated/binary ({size} B), skipped", file=sys.stderr)
+                continue
+            c["headers"], c["body"] = hdrs, body or None
+            keep.append(c)
+    return keep
+
+
+# ---------- transport (through the chain only) ----------
+def q(s):
+    s = str(s).replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + s.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
+
+
+TAG = "authz-diff"  # appended to the User-Agent of every replay; --source caido skips requests carrying it
+DROP = {"host", "content-length", "connection", "proxy-connection", "keep-alive", "transfer-encoding", "te",
+        "upgrade", "accept-encoding", "authorization", "cookie"}
+
+
+def build_headers(orig, ident_headers, strip=()):
+    """Original header pairs minus auth, hop-by-hop, Caido-[REDACTED] and profile-stripped ones, plus the identity's.
+    -> (header pairs, names dropped because Caido redacted them)"""
+    drop = DROP | {k.lower() for k in ident_headers} | {s.lower() for s in strip}
+    out, redacted = [], []
+    for k, v in orig:
+        if k.lower() in drop:
+            continue
+        if "[REDACTED]" in v:
+            redacted.append(k)
+            continue
+        out.append((k, v))
+    ua = [i for i, (k, _) in enumerate(out) if k.lower() == "user-agent"]
+    if ua:
+        out[ua[0]] = (out[ua[0]][0], f"{out[ua[0]][1]} {TAG}")
+    else:
+        out.append(("User-Agent", TAG))
+    return out + list(ident_headers.items()), redacted
+
+
+def send(method, url, headers, body=None, timeout=30):
+    """One request via bb-toolbox curl through Caido. Config on stdin keeps tokens out of argv.
+    headers: list of (name, value) pairs, sent as given."""
+    cfg = [f"url = {q(url)}", f"proxy = {q(PROXY)}", "silent", "show-error", "suppress-connect-headers",
+           f"max-time = {timeout}", "max-filesize = 5000000"]
+    cfg.append("head" if method == "HEAD" else "include")
+    if method not in ("GET", "HEAD") or body:
+        cfg.append(f"request = {q(method)}")
+    if body:
+        cfg.append(f"data-raw = {q(body)}")  # data-raw: a leading @ is not a file reference
+    for k, v in headers:
+        cfg.append(f"header = {q(f'{k}: {v}')}")
+    try:
+        p = subprocess.run(["docker", "exec", "-i", "bb-toolbox", "curl", "-K", "-"], input="\n".join(cfg).encode(),
+                           capture_output=True, timeout=timeout + 15)
+    except subprocess.TimeoutExpired:
+        return {"status": 0, "headers": {}, "body": "", "error": "timeout"}
+    raw = p.stdout
+    if p.returncode != 0 and not raw:
+        return {"status": 0, "headers": {}, "body": "", "error": p.stderr.decode(errors="replace").strip()[:200] or f"curl rc {p.returncode}"}
+    while True:
+        head, sep, rest = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        m = re.match(r"HTTP/\S+\s+(\d{3})", lines[0])
+        status = int(m.group(1)) if m else 0
+        if 100 <= status < 200 and sep:
+            raw = rest
+            continue
+        break
+    hdrs = {}
+    for ln in lines[1:]:
+        k, _, v = ln.partition(":")
+        if k:
+            hdrs[k.strip().lower()] = v.strip()
+    return {"status": status, "headers": hdrs, "body": rest.decode("utf-8", errors="replace"), "error": None}
+
+
+def stop_reason(r):
+    if r.get("error"):
+        if "CONNECT tunnel failed" in r["error"]:
+            return "enforcer/proxy refused CONNECT: " + r["error"]
+        return None
+    if "x-bb-enforcer" in r["headers"]:
+        return "enforcer: " + r["body"].strip()[:120]
+    if r["status"] == 429:
+        return "target 429 rate limit"
+    if r["headers"].get("cf-mitigated") or WAF.search(r["body"][:20000]):
+        return f"WAF/bot challenge (status {r['status']})"
+    return None
+
+
+# ---------- report ----------
+def md_cell(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def write_report(path_md, path_json, meta, rows, red):
+    order = {"LIKELY_BOLA": 0, "MISSING_AUTH": 1, "INCONCLUSIVE": 2, "ENFORCED": 3}
+    counts = {}
+    for r in rows:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    L = [f"# authz-diff {meta['slug']} {meta['started']}", "",
+         f"- source: {meta['source']}" + (f" (HTTPQL `{meta['httpql']}`)" if meta.get("httpql") else f", log days: {meta['from']}..{meta['to']}") + f", candidates {meta['candidates']}, replayed {meta['replayed']}, "
+         f"skipped writes {meta['skipped_writes']}", f"- baseline: {meta['baseline']}, identities: {', '.join(meta['identities'])}",
+         f"- verdicts: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: order.get(kv[0], 9))) or "none")]
+    if meta.get("spec"):
+        L.append(f"- spec: {meta['spec']}, {len(meta['unsampled'])} operations UNSAMPLED (no concrete request seen, not tested), "
+                 f"{meta['unmatched_requests']} requests matched no operation")
+        L += [f"  - UNSAMPLED {op}" for op in meta["unsampled"]]
+    if meta.get("dropped_redacted"):
+        L.append("- headers dropped because Caido redacted their value (add them per identity in the profile if the app needs them): "
+                 + ", ".join(f"{k} x{v}" for k, v in meta["dropped_redacted"].items()))
+    if meta.get("stopped"):
+        L.append(f"- **STOPPED: {meta['stopped']}**: partial results; check the target or the enforcer before re-running.")
+    L += ["", "Heuristic output, not a finding: confirm every LIKELY_BOLA / MISSING_AUTH by hand with own A/B objects.", "",
+          "| # | verdict | identity | method | url | object ids | A st/len | X st/len | sim | keys | len | reason |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rows, key=lambda r: (order.get(r["verdict"], 9), r["n"])):
+        L.append("| " + " | ".join(md_cell(red(x)) for x in (
+            r["n"], r["verdict"], r["identity"], r["method"], r["url"], ", ".join(r["ids"]) or "-",
+            f"{r['a_status']}/{r['a_len']}", f"{r['x_status']}/{r['x_len']}",
+            "-" if r["sim"] is None else r["sim"], "-" if r["keys"] is None else r["keys"],
+            "-" if r["lenr"] is None else r["lenr"], r["reason"])) + " |")
+    path_md.write_text("\n".join(L) + "\n")
+    path_json.write_text(red(json.dumps({"meta": meta, "rows": rows}, indent=1)) + "\n")
+
+
+# ---------- offline self-test of the classifier ----------
+def selftest():
+    J = lambda o, s=200, h=None: {"status": s, "headers": h or {"content-type": "application/json"}, "body": json.dumps(o), "error": None}
+    a = J({"id": 4711, "email": "alice@x.test", "orders": [1, 2], "updated_at": "2026-01-01T00:00:00Z"})
+    u = "https://t.test/api/users/4711"
+    cases = [
+        ("bola marker", classify(u, a, J({"id": 4711, "email": "alice@x.test", "orders": [1, 2], "updated_at": "2026-02-02T00:00:00Z"}),
+                                 "B", False, ["alice@x.test"], ["bob@x.test"]), "LIKELY_BOLA"),
+        ("bola sim", classify(u, a, J({"id": 4711, "email": "alice@x.test", "orders": [1, 2], "updated_at": "x"}),
+                              "B", False, [], []), "LIKELY_BOLA"),
+        ("anon leak", classify(u, a, a, "anon", True, ["alice@x.test"], []), "MISSING_AUTH"),
+        ("403", classify(u, a, J({"m": "no"}, 403), "B", False, [], []), "ENFORCED"),
+        ("login redirect", classify(u, a, {"status": 302, "headers": {"location": "/login?next=x"}, "body": "", "error": None},
+                                    "anon", True, [], []), "ENFORCED"),
+        ("error in 200", classify(u, a, J({"error": "forbidden"}), "B", False, [], []), "ENFORCED"),
+        ("own data", classify("https://t.test/api/me", a, J({"id": 99, "email": "bob@x.test", "orders": []}),
+                              "B", False, ["alice@x.test"], ["bob@x.test"]), "ENFORCED"),
+        ("no object id", classify("https://t.test/api/me", a, a, "B", False, [], []), "INCONCLUSIVE"),
+        ("spa shell", classify(u, {"status": 200, "headers": {"content-type": "text/html"}, "body": '<!doctype html><div id="root"></div>', "error": None},
+                               {"status": 200, "headers": {"content-type": "text/html"}, "body": '<!doctype html><div id="root"></div>', "error": None},
+                               "B", False, [], []), "INCONCLUSIVE"),
+        ("baseline failed", classify(u, J({}, 500), a, "B", False, [], []), "INCONCLUSIVE"),
+        ("404 object", classify(u, a, J({}, 404), "B", False, [], []), "ENFORCED"),
+        ("public via anon", classify(u, a, a, "B", False, [], [], anon_resp=a), "INCONCLUSIVE"),
+        ("reflected marker", classify("https://t.test/api/u?email=alice@x.test", a, J({"q": "alice@x.test"}), "B", False, ["alice@x.test"], []), "ENFORCED"),
+    ]
+    bad = 0
+    for name, got, want in cases:
+        ok = got["verdict"] == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got['verdict']} ({got['reason']})" + ("" if ok else f" want {want}"))
+    s = {"status": 200, "headers": {"x-bb-enforcer": "rate limit"}, "body": "bb-enforcer: rate limit: x", "error": None}
+    for name, r, want in (("enforcer stop", s, True), ("429 stop", J({}, 429), True), ("cf stop", J({}, 403, {"cf-mitigated": "challenge"}), True),
+                          ("plain 403 no stop", J({}, 403), False)):
+        ok = bool(stop_reason(r)) == want
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    h, d = build_headers([("Host", "t"), ("User-Agent", "Mozilla/5.0"), ("Authorization", "[REDACTED]"), ("Cookie", "[REDACTED]"),
+                          ("X-Csrf", "[REDACTED]"), ("X-Tenant", "7"), ("Content-Length", "3"), ("X-Old", "1")],
+                         {"Authorization": "Bearer b"}, ["x-old"])
+    ok = h == [("User-Agent", "Mozilla/5.0 authz-diff"), ("X-Tenant", "7"), ("Authorization", "Bearer b")] and d == ["X-Csrf"]
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} header swap: {h} dropped {d}")
+    ok = build_headers([], {}, [])[0] == [("User-Agent", TAG)] and q('a"b\\c\n') == '"a\\"b\\\\c\\n"'
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} anon headers + curl-config quoting")
+    ids = object_ids("https://t.test/api/x", '{"order": {"order_id": 4711}, "note": "hi"}')
+    ok = ids == ["body:order.order_id=4711"]
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} body object id: {ids}")
+    got = classify("https://t.test/api/x", a, J({"echo": "alice@x.test"}), "B", False, ["alice@x.test"], [], body='{"email":"alice@x.test"}')
+    ok = got["verdict"] != "LIKELY_BOLA"
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} marker reflected from request body: {got['verdict']}")
+    red = redactor({"sekret-token-A": "A"})
+    ok = red("Bearer sekret-token-A") == "Bearer <REDACTED:A>"
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} redaction")
+    print("selftest:", "PASS" if not bad else f"{bad} FAILED")
+    return 1 if bad else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("slug", nargs="?", help="engagement slug (engagements/<slug>, must be in active/)")
+    ap.add_argument("--from", dest="frm", help="first log day YYYY-MM-DD (default today, UTC)")
+    ap.add_argument("--to", help="last log day YYYY-MM-DD (default --from)")
+    ap.add_argument("--url", help="only URLs matching this regex")
+    ap.add_argument("--exclude", help="skip URLs matching this regex (e.g. logout|signout)")
+    ap.add_argument("--profile", help="default engagements/<slug>/work/authz-profiles.json")
+    ap.add_argument("--identities", help="comma list to test against the baseline (default: all others)")
+    ap.add_argument("--max", type=int, default=40, help="max distinct requests to replay (default 40)")
+    ap.add_argument("--any-status", action="store_true", help="also take requests that were logged with 4xx/5xx")
+    ap.add_argument("--include-static", action="store_true", help="also take .js/.css/images/fonts")
+    ap.add_argument("--allow-writes", action="store_true", help="replay non-GET/HEAD too (needs work/authz-allow-writes)")
+    ap.add_argument("--source", choices=("proxylog", "caido"), default="proxylog",
+                    help="proxylog: method+URL only (default); caido: full original headers+body from Caido history via caido-mcp-server")
+    ap.add_argument("--httpql", help="--source caido: extra HTTPQL filter, ANDed (e.g. 'req.path.cont:\"/api/\"')")
+    ap.add_argument("--last", type=int, default=300, help="--source caido: scan at most this many newest history entries (default 300)")
+    ap.add_argument("--spec", help="OpenAPI file (tools/proxylog2openapi): its operations are the endpoint list, one sample per operation, UNSAMPLED ones listed")
+    ap.add_argument("--dry-run", action="store_true", help="list candidate requests, send nothing (with --spec: the chosen representatives + UNSAMPLED)")
+    ap.add_argument("--selftest", action="store_true", help="offline classifier/stop/redaction tests, no traffic")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest()
+    if not a.slug:
+        ap.error("slug required")
+    edir = ROOT / "engagements" / a.slug
+    if not (ROOT / "active" / a.slug).exists():
+        sys.exit(f"authz-diff: {a.slug} is not active (active/{a.slug} missing)")
+    enf = load_enforcer()
+    eng = enf.Engagement(a.slug, enf._load_yaml((edir / "scope.yaml").read_text()), {})
+    rps = eng.rps or 1.0
+    today = dt.datetime.now(dt.timezone.utc).date()
+    frm = dt.date.fromisoformat(a.frm) if a.frm else (None if a.source == "caido" else today)
+    to = dt.date.fromisoformat(a.to) if a.to else frm
+    idents, base_name, secrets, strip = load_profile(a.profile or edir / "work/authz-profiles.json")
+    red = redactor(secrets)
+    others = [i for i in (a.identities.split(",") if a.identities else idents) if i != base_name]
+    for i in others:
+        if i not in idents:
+            sys.exit(f"authz-diff: identity {i} not in profile")
+    anon_name = next((i for i in others if idents[i]["anon"]), None)
+    writes_ok = a.allow_writes and (edir / "work/authz-allow-writes").exists()
+    if a.allow_writes and not writes_ok:
+        print(f"authz-diff: --allow-writes ignored, {edir}/work/authz-allow-writes missing", file=sys.stderr)
+    url_re, ex_re = re.compile(a.url) if a.url else None, re.compile(a.exclude, re.I) if a.exclude else None
+    if a.source == "caido":
+        mcp = Mcp()
+        httpql = caido_query(eng, frm, a.httpql)
+        cands = caido_candidates(mcp, eng, httpql, a.last, url_re, ex_re, a.any_status, a.include_static)
+    else:
+        cands = candidates(a.slug, eng, frm, to, url_re, ex_re, a.any_status, a.include_static)
+    unsampled, unmatched = [], 0
+    if a.spec:
+        cands, unsampled, unmatched = apply_spec(cands, load_spec(a.spec, enf))
+    todo, skipped = [], 0
+    for c in cands:
+        if c["method"] in SAFE or writes_ok:
+            todo.append(c)
+        else:
+            skipped += 1
+    todo = todo[:a.max]
+    if a.source == "caido":
+        todo = caido_fetch(mcp, todo)
+        mcp.close()
+    if a.dry_run:
+        for c in todo:
+            hdrs, dropped = build_headers(c.get("headers") or [], {}, strip)
+            extra = f" headers={[k for k, _ in hdrs]}" + (f" dropped-redacted={dropped}" if dropped else "") + \
+                    (f" body={len(c['body'])}B" if c.get("body") else "") if a.source == "caido" else ""
+            print(c["method"], red(c["url"]), object_ids(c["url"], c.get("body")) or "", red(extra), f"[{c['spec_op']}]" if a.spec else "")
+        for op in unsampled:
+            print("UNSAMPLED", op)
+        if a.spec:
+            print(f"spec: {len(unsampled)} operations UNSAMPLED, {unmatched} requests matched no operation", file=sys.stderr)
+        print(f"{len(todo)} to replay x {1 + len(others)} identities, {skipped} writes skipped, {len(cands)} candidates", file=sys.stderr)
+        return 0
+    started = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    meta = {"slug": a.slug, "started": started, "source": a.source, "from": str(frm), "to": str(to), "candidates": len(cands),
+            "replayed": 0, "skipped_writes": skipped, "baseline": base_name, "identities": others, "stopped": None,
+            "httpql": httpql if a.source == "caido" else None, "spec": a.spec, "unsampled": unsampled, "unmatched_requests": unmatched, "dropped_redacted": {}, "rps": rps, "via": "docker exec bb-toolbox curl -> Caido 127.0.0.1:8080 -> enforcer -> VPN"}
+    rows, last, base_fails = [], [0.0], 0
+
+    def paced(c, ident):
+        wait = last[0] + 1.0 / rps - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        hdrs, dropped = build_headers(c.get("headers") or [], idents[ident]["headers"], strip)
+        for k in dropped:
+            meta["dropped_redacted"][k] = meta["dropped_redacted"].get(k, 0) + 1
+        r = send(c["method"], c["url"], hdrs, c.get("body"))
+        last[0] = time.monotonic()
+        return r
+    for n, c in enumerate(todo, 1):
+        resp = {}
+        for ident in [base_name] + others:
+            r = paced(c, ident)
+            why = stop_reason(r)
+            if why:
+                meta["stopped"] = f"{why} at #{n} {ident} {c['method']} {c['url']}"
+                break
+            resp[ident] = r
+        if meta["stopped"]:
+            break
+        b = resp[base_name]
+        base_fails = base_fails + 1 if (b.get("error") or b["status"] in (401, 403)) else 0
+        meta["replayed"] = n
+        for ident in others:
+            x = resp[ident]
+            v = classify(c["url"], b, x, ident, idents[ident]["anon"], idents[base_name]["markers"], idents[ident]["markers"],
+                         anon_resp=resp.get(anon_name), body=c.get("body"))
+            rows.append({"n": n, "method": c["method"], "url": c["url"], "ids": object_ids(c["url"], c.get("body")), "identity": ident,
+                         "caido_id": c.get("caido_id"), "req_body_len": len(c.get("body") or ""),
+                         "a_status": b["status"], "a_len": len(b["body"]), "x_status": x["status"], "x_len": len(x["body"]),
+                         "x_snippet": red(x["body"])[:300], **v})
+            print(f"#{n} {ident:8} {v['verdict']:13} {c['method']} {red(c['url'])}", file=sys.stderr)
+        if base_fails >= 3:
+            meta["stopped"] = "baseline A failed 3x in a row (401/403/error): session expired or blocked"
+            break
+    out = edir / "work"
+    out.mkdir(exist_ok=True)
+    md, js = out / f"authz-diff-{started}.md", out / f"authz-diff-{started}.json"
+    write_report(md, js, meta, rows, red)
+    print(f"{md}\n{js}" + (f"\nSTOPPED: {red(meta['stopped'])}" if meta["stopped"] else ""))
+    return 2 if meta["stopped"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

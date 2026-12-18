@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Offline vendor-docs corpus for "is this by design?" checks. Never touches the target's own hosts.
+
+  tools/docs-grab fetch <slug> [--repo owner/repo ...] [--llms HOST ...] [--wayback URL ...] [--find QUERY]
+  tools/docs-grab search <slug|all> REGEX [-C N] [-m MAX]
+
+fetch builds ${LEASHED_DATA:-./data}/docs/<slug>/ and links it to engagements/<slug>/work/docs when the
+engagement exists. Sources (only github.com and archive.org are contacted):
+  --repo owner/repo   shallow `git clone` of the vendor's public docs/SDK repo (repeatable), into repo/<owner>__<repo>
+  --llms HOST         Wayback copy of https://HOST/llms.txt and llms-full.txt (repeatable); HOST is only a lookup key
+  --wayback URL       Wayback copy of one docs page (permissions/roles pages), HTML reduced to text (repeatable)
+  --find QUERY        list candidate public repos via `gh search repos` (nothing is cloned)
+A docs page that Wayback lacks is NOT fetched from the vendor: read it through the chain during the live gate.
+search runs a case-insensitive regex over text-like files (md, mdx, txt, rst, yaml, json, html) of one corpus or
+of all, e.g.  tools/docs-grab search example-program 'removed member|service account|viewer can' -C 1
+"""
+import os
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+import argparse, gzip, html.parser, json, pathlib, re, subprocess, sys, urllib.parse, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BASE = pathlib.Path((LEASHED_DATA + "/docs"))
+EXT = {".md", ".mdx", ".txt", ".rst", ".yaml", ".yml", ".json", ".html", ".adoc"}
+UA = {"User-Agent": "bb-docs-grab/1"}
+
+
+def get(url):
+    host = urllib.parse.urlparse(url).hostname or ""
+    assert host in ("archive.org", "web.archive.org"), f"refusing non-archive host {host}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40) as r:
+        raw = r.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", "replace")
+
+
+class Text(html.parser.HTMLParser):
+    def __init__(self): super().__init__(); self.o = []; self.skip = 0
+    def handle_starttag(self, t, a):
+        if t in ("script", "style", "nav", "svg"): self.skip += 1
+    def handle_endtag(self, t):
+        if t in ("script", "style", "nav", "svg") and self.skip: self.skip -= 1
+        if t in ("p", "li", "div", "h1", "h2", "h3", "h4", "tr", "br"): self.o.append("\n")
+    def handle_data(self, d):
+        if not self.skip: self.o.append(d)
+
+
+def wayback(url):
+    """Closest snapshot text for url, or None."""
+    j = json.loads(get("https://archive.org/wayback/available?url=" + urllib.parse.quote(url, safe="")))
+    snap = (j.get("archived_snapshots") or {}).get("closest")
+    if not snap or not snap.get("available"):
+        return None, None
+    ts = snap["timestamp"]
+    return ts, get(f"https://web.archive.org/web/{ts}id_/{url}")
+
+
+def slugify(s): return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_")[:120]
+
+
+def cmd_fetch(a):
+    d = BASE / a.slug
+    (d / "repo").mkdir(parents=True, exist_ok=True); (d / "wayback").mkdir(exist_ok=True)
+    eng = ROOT / "engagements" / a.slug / "work"
+    if eng.is_dir() and not (eng / "docs").exists():
+        (eng / "docs").symlink_to(d)
+    if a.find:
+        print(subprocess.run(["gh", "search", "repos", a.find, "--limit", "10", "--json", "fullName,description,updatedAt", "-q",
+                              '.[] | "\\(.fullName)\\t\\(.updatedAt[:10])\\t\\(.description // "")"'], capture_output=True, text=True).stdout)
+    for r in a.repo or []:
+        dest = d / "repo" / r.replace("/", "__")
+        if dest.exists():
+            subprocess.run(["git", "-C", str(dest), "pull", "--ff-only", "-q"])
+        else:
+            p = subprocess.run(["git", "clone", "--depth", "1", "-q", f"https://github.com/{r}.git", str(dest)], capture_output=True, text=True)
+            if p.returncode: print(f"repo {r}: FAILED {p.stderr.strip()[:200]}"); continue
+        n = sum(1 for f in dest.rglob("*") if f.suffix in EXT and ".git" not in f.parts)
+        print(f"repo {r}: {n} text files")
+    for h in a.llms or []:
+        for name in ("llms.txt", "llms-full.txt"):
+            ts, body = wayback(f"https://{h}/{name}")
+            if body is None: print(f"llms {h}/{name}: no Wayback copy"); continue
+            (d / "wayback" / f"{slugify(h)}__{name}").write_text(f"<!-- wayback {ts} -->\n" + body)
+            print(f"llms {h}/{name}: snapshot {ts}, {len(body)} bytes")
+    for u in a.wayback or []:
+        ts, body = wayback(u)
+        if body is None: print(f"wayback {u}: no copy (read it through the chain at the live gate)"); continue
+        t = Text(); t.feed(body)
+        txt = re.sub(r"\n\s*\n+", "\n\n", "".join(t.o))
+        (d / "wayback" / (slugify(u) + ".txt")).write_text(f"<!-- {u} wayback {ts} -->\n" + txt)
+        print(f"wayback {u}: snapshot {ts}, {len(txt)} chars")
+    print(f"corpus: {d}")
+
+
+def cmd_search(a):
+    dirs = [p for p in BASE.iterdir() if p.is_dir()] if a.slug == "all" and BASE.exists() else [BASE / a.slug]
+    rx = re.compile(a.regex, re.I)
+    hits = 0
+    for d in dirs:
+        if not d.is_dir(): sys.exit(f"no corpus {d}; run: tools/docs-grab fetch {a.slug} ...")
+        for f in sorted(d.rglob("*")):
+            if not f.is_file() or f.suffix not in EXT or ".git" in f.parts: continue
+            try: lines = f.read_text(errors="replace").splitlines()
+            except OSError: continue
+            for i, l in enumerate(lines):
+                if rx.search(l):
+                    hits += 1
+                    if hits > a.max: print(f"... stopped at {a.max} hits (-m to raise)"); return
+                    print(f"{f.relative_to(BASE)}:{i+1}:")
+                    for j in range(max(0, i - a.C), min(len(lines), i + a.C + 1)): print(f"   {lines[j][:300]}")
+    print(f"{hits} hit(s)")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    f = s.add_parser("fetch"); f.add_argument("slug"); f.add_argument("--repo", action="append"); f.add_argument("--llms", action="append")
+    f.add_argument("--wayback", action="append"); f.add_argument("--find"); f.set_defaults(f=cmd_fetch)
+    q = s.add_parser("search"); q.add_argument("slug"); q.add_argument("regex"); q.add_argument("-C", type=int, default=0); q.add_argument("-m", "--max", type=int, default=50); q.set_defaults(f=cmd_search)
+    a = p.parse_args(); a.f(a)
+
+
+if __name__ == "__main__":
+    main()

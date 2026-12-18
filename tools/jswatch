@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""jswatch <slug>: track JS bundles of one engagement and report endpoint changes.
+
+Bundle URLs come from the proxylog (responses of engagement <slug> and support:<slug> whose
+path ends in .js/.mjs). The log holds no bodies, so bodies are only fetched with --refetch
+(exact URLs, through the chain via bb-toolbox, <= 1 rps). Bodies are stored by sha256, endpoints
+and secrets are extracted with jsluice (regex fallback), and the result is diffed against the
+previous run into engagements/<slug>/work/jswatch-<date>.md.
+
+Source maps (with --refetch, off with --no-sourcemaps): when a bundle ends in a sourceMappingURL
+comment (same host only; data: URIs are decoded locally) or <url>.map exists, the .map is fetched
+with the same fetch() (one extra GET, same <= 1 rps pacing) and stored under maps/. denandz/sourcemapper
+then runs ONLY on that local file (its own HTTP client is never used: absolute path as -url, proxy
+variables stripped from its environment) and writes the original sources to src/<bundle-sha>/;
+jsluice and the GraphQL/flag extractors run over them (node_modules skipped) and merge into the
+same report. --from-dir also picks up a sibling <file>.map offline. A SourceMap response header is
+not read (fetch() returns no headers).
+"""
+import argparse, base64, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, time
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+from urllib.parse import urljoin, urlsplit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+DATA = LEASHED_DATA
+LOGDIR = f"{DATA}/proxylog"
+JSLUICE = os.environ.get("JSLUICE") or f"{DATA}/gopath/bin/jsluice"
+SOURCEMAPPER = os.environ.get("SOURCEMAPPER") or f"{DATA}/gopath/bin/sourcemapper"
+SMAP_RE = re.compile(rb'//[#@]\s*sourceMappingURL=(\S+)\s*$')
+SRC_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte")
+
+GQL_RE = re.compile(r'\b(query|mutation|subscription)\s+([A-Za-z_]\w{2,})\s*[({]')
+GQL_OPNAME_RE = re.compile(r'operationName["\']?\s*[:=]\s*["\']([A-Za-z_]\w{2,})["\']')
+FLAG_RES = [
+    re.compile(r'(?:isEnabled|useFlag|useFeatureFlag|variation|boolVariation|isFeatureEnabled|getFeatureFlag|hasFeature|featureEnabled)\(\s*["\']([\w.:-]{3,80})["\']'),
+    re.compile(r'(?:featureFlags?|flags|features|featureToggles?)\??\.([A-Za-z_]\w{2,60})'),
+    re.compile(r'(?:featureFlags?|flags|features|featureToggles?)\??\[\s*["\']([\w.:-]{3,80})["\']\s*\]'),
+    re.compile(r'["\']((?:FEATURE|ENABLE|ENABLED|FF)_[A-Z0-9_]{3,60})["\']'),
+]
+REGEX_URL_RE = re.compile(r'["\'`](https?://[^\s"\'`<>\\]{4,200}|/[A-Za-z0-9_.~%-]+(?:/[A-Za-z0-9_.~%{}:$-]+){1,12})["\'`]')
+STATIC_EXT = re.compile(r'\.(?:js|mjs|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map|webp|avif|mp4|webm)(?:[?#].*)?$', re.I)
+
+
+def die(msg, code=1):
+    print(f"jswatch: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def log_urls(slug, days):
+    """Bundle URLs seen in responses of the engagement (and its support hosts)."""
+    names = {slug, f"support:{slug}"}
+    files = sorted(glob.glob(f"{LOGDIR}/proxy-*.jsonl"))
+    if days:
+        files = files[-days:]
+    urls = {}
+    for f in files:
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if '"response"' not in line or ".js" not in line and ".mjs" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("ev") != "response" or d.get("engagement") not in names or d.get("status") != 200:
+                    continue
+                u = d.get("url", "")
+                path = u.split("?")[0].split("#")[0]
+                if path.endswith((".js", ".mjs")):
+                    urls[u] = d.get("ts", "")
+    return urls
+
+
+def fetch(url):
+    """One GET through bb-toolbox (env proxy -> Caido -> enforcer -> VPN). Returns bytes or None."""
+    cmd = ["docker", "exec", "bb-toolbox", "curl", "-s", "-m", "40", "--max-filesize", "20000000",
+           "-w", "\n%{http_code}", url]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=60).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    body, _, code = out.rpartition(b"\n")
+    if code.strip() != b"200":
+        print(f"  skip {url}: HTTP {code.strip().decode(errors='replace') or 'none'}", file=sys.stderr)
+        return None
+    return body
+
+
+def map_url_for(url, body):
+    """Map location for a bundle: last sourceMappingURL comment (same host only), else <url>.map.
+    Returns (kind, value): ('data', bytes) | ('url', str) | (None, reason)."""
+    m = SMAP_RE.search(body[-4096:])
+    if not m:
+        return "url", url.split("?")[0].split("#")[0] + ".map"
+    ref = m.group(1).decode("utf-8", "replace")
+    if ref.startswith("data:"):
+        try:
+            return "data", base64.b64decode(ref.split(",", 1)[1])
+        except (IndexError, ValueError):
+            return None, "unparseable data: sourceMappingURL"
+    mu = urljoin(url, ref)
+    if urlsplit(mu).scheme not in ("http", "https") or urlsplit(mu).netloc != urlsplit(url).netloc:
+        return None, f"sourceMappingURL leaves the bundle host: {mu[:120]}"
+    return "url", mu
+
+
+def recover_sources(store, h, mapbytes):
+    """Run sourcemapper on a LOCAL copy of the map. Returns number of recovered source files (0 = none)."""
+    try:
+        sm = json.loads(mapbytes)
+    except ValueError:
+        return 0
+    if not isinstance(sm, dict) or not sm.get("sources") or not sm.get("sourcesContent"):
+        return 0
+    mp = f"{store}/maps/{h}.map"
+    with open(mp, "wb") as fh:
+        fh.write(mapbytes)
+    out = f"{store}/src/{h}"
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    # Local path only: sourcemapper treats http(s)/data input as a fetch. No proxy env, so a bug can't go direct either.
+    assert os.path.isabs(mp) and not mp.startswith(("http", "data"))
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    try:
+        r = subprocess.run([SOURCEMAPPER, "-url", mp, "-output", out], capture_output=True, text=True, env=env, timeout=180)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"  sourcemapper failed on {mp}: {e}", file=sys.stderr)
+        return 0
+    if r.returncode:
+        print(f"  sourcemapper rc={r.returncode} on {mp}: {r.stderr.strip()[-200:]}", file=sys.stderr)
+    return sum(len(f) for _, _, f in os.walk(out)) if os.path.isdir(out) else 0
+
+
+def extract_src(srcdir, use_jsluice):
+    """Extract over recovered sources (node_modules skipped), merged into one result."""
+    agg = {k: set() for k in ("endpoints", "secrets", "gql", "flags")}
+    for root, dirs, files in os.walk(srcdir):
+        dirs[:] = [d for d in dirs if d != "node_modules"]
+        for f in files:
+            if f.lower().endswith(SRC_EXT):
+                ex = extract(os.path.join(root, f), use_jsluice)
+                for k in agg:
+                    agg[k].update(ex[k])
+    return {k: sorted(v) for k, v in agg.items()}
+
+
+def extract(path, use_jsluice):
+    """-> {'endpoints': [...], 'secrets': [...], 'gql': [...], 'flags': [...]}"""
+    with open(path, "rb") as fh:
+        text = fh.read().decode("utf-8", "replace")
+    eps, secrets = set(), []
+    if use_jsluice:
+        r = subprocess.run([JSLUICE, "urls", path], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            u = d.get("url", "")
+            if u and not STATIC_EXT.search(u):
+                eps.add(f"{(d.get('method') or 'ANY').upper()} {u}")
+        r = subprocess.run([JSLUICE, "secrets", path], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            data = json.dumps(d.get("data", ""), sort_keys=True)
+            secrets.append(f"{d.get('kind', '?')}: {mask(data)}")
+    else:
+        for m in REGEX_URL_RE.finditer(text):
+            if not STATIC_EXT.search(m.group(1)):
+                eps.add(f"ANY {m.group(1)}")
+    gql = {f"{k} {n}" for k, n in GQL_RE.findall(text)} | {f"op {n}" for n in GQL_OPNAME_RE.findall(text)}
+    flags = set()
+    for rx in FLAG_RES:
+        flags.update(rx.findall(text))
+    return {"endpoints": sorted(eps), "secrets": sorted(set(secrets)), "gql": sorted(gql), "flags": sorted(flags)}
+
+
+def mask(s):
+    """Keep reports from carrying whole secrets: first 6 and last 2 chars of long values."""
+    return re.sub(r'([A-Za-z0-9_\-+/=.]{12,})', lambda m: m.group(1)[:6] + "..." + m.group(1)[-2:], s)
+
+
+def snapshot_from(index, extracts):
+    agg = {k: set() for k in ("endpoints", "secrets", "gql", "flags")}
+    for ent in index.values():
+        ex = extracts.get(ent["hash"])
+        if ex:
+            for k in agg:
+                agg[k].update(ex[k])
+    return {k: sorted(v) for k, v in agg.items()}
+
+
+def md_list(items, limit=300):
+    if not items:
+        return "_none_\n"
+    out = "".join(f"- `{i}`\n" for i in items[:limit])
+    if len(items) > limit:
+        out += f"- ... {len(items) - limit} more\n"
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Collect JS bundles of an engagement from the proxylog, extract endpoints/secrets/GraphQL ops/"
+                    "feature flags and diff against the last run.",
+        epilog="Report: engagements/<slug>/work/jswatch-<date>.md. Store: ${LEASHED_DATA:-./data}/jswatch/<slug>/. "
+               "Without --refetch only already stored bodies (and --from-dir files) are analysed.")
+    ap.add_argument("slug", help="engagement slug (engagements/<slug>)")
+    ap.add_argument("--refetch", action="store_true",
+                    help="fetch the bundle URLs through the chain (bb-toolbox curl, <= 1 rps); needs the engagement active")
+    ap.add_argument("--from-dir", metavar="DIR", help="ingest local .js/.mjs files (offline, no traffic)")
+    ap.add_argument("--url", action="append", default=[], metavar="URL", help="extra exact URL to track (repeatable)")
+    ap.add_argument("--days", type=int, default=0, help="only the last N proxylog days (default all)")
+    ap.add_argument("--rps", type=float, default=1.0, help="refetch rate, capped at 1 (default 1)")
+    ap.add_argument("--no-sourcemaps", action="store_true", help="with --refetch: do not fetch .map files / recover sources")
+    ap.add_argument("--no-jsluice", action="store_true", help="use the regex extractor instead of jsluice")
+    ap.add_argument("--dry-run", action="store_true", help="list bundle URLs found in the log and stop")
+    a = ap.parse_args()
+
+    edir = f"{ROOT}/engagements/{a.slug}"
+    if not os.path.isdir(edir):
+        die(f"no engagement {edir}")
+    store = f"{DATA}/jswatch/{a.slug}"
+    for sub in ("blobs", "extract", "runs", "maps", "src"):
+        os.makedirs(f"{store}/{sub}", exist_ok=True)
+
+    urls = log_urls(a.slug, a.days)
+    for u in a.url:
+        urls.setdefault(u, "")
+    print(f"{len(urls)} bundle URLs in proxylog/--url for {a.slug}")
+    if a.dry_run:
+        for u in sorted(urls):
+            print(u)
+        return
+
+    idx_path = f"{store}/index.json"
+    index = json.load(open(idx_path)) if os.path.exists(idx_path) else {}
+    old_index = json.loads(json.dumps(index))
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    gap = 1.0 / min(max(a.rps, 0.01), 1.0)
+
+    def put(url, body):
+        h = hashlib.sha256(body).hexdigest()
+        bp = f"{store}/blobs/{h}.js"
+        if not os.path.exists(bp):
+            with open(bp, "wb") as fh:
+                fh.write(body)
+        index[url] = {"hash": h, "seen": now, "size": len(body)}
+        return h
+
+    def sourcemap(url, h, body, mapbytes=None):
+        """Recover sources for bundle hash h. mapbytes given = local/offline; else fetch through the chain."""
+        if os.path.isdir(f"{store}/src/{h}") or os.path.exists(f"{store}/maps/{h}.none"):
+            return  # same bundle content already handled
+        mtype, mval = None, None
+        if mapbytes is None:
+            mtype, mval = map_url_for(url, body)
+            if mtype == "data":
+                mapbytes = mval
+            elif mtype is None:
+                print(f"  no map for {url}: {mval}", file=sys.stderr)
+                open(f"{store}/maps/{h}.none", "w").close()
+                return
+            else:
+                mapbytes = paced_fetch(mval)
+        n = recover_sources(store, h, mapbytes) if mapbytes else 0
+        if n:
+            index[url]["map"] = {"url": mval if mtype == "url" else (mtype or "local"), "files": n}
+            print(f"  sourcemap {url}: {n} sources recovered")
+        else:
+            open(f"{store}/maps/{h}.none", "w").close()
+
+    last = [0.0]
+
+    def paced_fetch(u):
+        """fetch() with <= rps spacing shared by bundle and map GETs."""
+        wait = gap - (time.time() - last[0])
+        if wait > 0:
+            time.sleep(wait)
+        r = fetch(u)
+        last[0] = time.time()
+        return r
+
+    if a.from_dir:
+        found = sorted(set(glob.glob(os.path.join(a.from_dir, "**", "*.js"), recursive=True) +
+                           glob.glob(os.path.join(a.from_dir, "**", "*.mjs"), recursive=True)))
+        for p in found:
+            b = open(p, "rb").read()
+            h = put("file://" + os.path.abspath(p), b)
+            if os.path.isfile(p + ".map"):
+                sourcemap("file://" + os.path.abspath(p), h, b, open(p + ".map", "rb").read())
+        # A local directory is the full truth for its files: drop file:// entries that vanished.
+        present = {"file://" + os.path.abspath(p) for p in found}
+        root = "file://" + os.path.abspath(a.from_dir) + "/"
+        for u in [u for u in index if u.startswith(root) and u not in present]:
+            del index[u]
+
+    if a.refetch:
+        if not os.path.exists(f"{ROOT}/active/{a.slug}"):
+            die(f"{a.slug} is not active (active/{a.slug} missing); the enforcer would block the fetches")
+        for u in sorted(urls):
+            body = paced_fetch(u)
+            if body:
+                h = put(u, body)
+                if not a.no_sourcemaps:
+                    sourcemap(u, h, body)
+    elif urls:
+        missing = [u for u in urls if u not in index]
+        if missing:
+            print(f"{len(missing)} URLs have no stored body; use --refetch to fetch them through the chain")
+
+    use_jsluice = not a.no_jsluice and os.access(JSLUICE, os.X_OK)
+    if not use_jsluice:
+        print("jsluice not used: regex fallback extractor" if a.no_jsluice else
+              f"jsluice missing at {JSLUICE}: regex fallback extractor", file=sys.stderr)
+    method = "jsluice" if use_jsluice else "regex"
+    extracts = {}
+    for ent in list(index.values()) + list(old_index.values()):
+        h = ent["hash"]
+        if h in extracts:
+            continue
+        ep = f"{store}/extract/{h}.{method}.json"
+        if os.path.exists(ep):
+            extracts[h] = json.load(open(ep))
+        elif os.path.exists(f"{store}/blobs/{h}.js"):
+            extracts[h] = extract(f"{store}/blobs/{h}.js", use_jsluice)
+            json.dump(extracts[h], open(ep, "w"))
+        sp = f"{store}/extract/{h}.{method}.src.json"
+        if h in extracts and os.path.isdir(f"{store}/src/{h}"):
+            if not os.path.exists(sp):
+                json.dump(extract_src(f"{store}/src/{h}", use_jsluice), open(sp, "w"))
+            sx = json.load(open(sp))
+            extracts[h] = {k: sorted(set(extracts[h][k]) | set(sx[k])) for k in extracts[h]}
+    new_snap = snapshot_from(index, extracts)
+
+    runs = sorted(glob.glob(f"{store}/runs/*.json"))
+    prev = json.load(open(runs[-1])) if runs else None
+    base = prev["snapshot"] if prev else None
+    json.dump(index, open(idx_path, "w"), indent=1)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    json.dump({"ts": now, "method": method, "index": index, "snapshot": new_snap}, open(f"{store}/runs/{stamp}.json", "w"))
+
+    pidx = prev["index"] if prev else {}
+    added_b = sorted(u for u in index if u not in pidx)
+    removed_b = sorted(u for u in pidx if u not in index)
+    changed_b = sorted(u for u in index if u in pidx and pidx[u]["hash"] != index[u]["hash"])
+
+    def diff(k):
+        o, n = set(base[k]) if base else set(), set(new_snap[k])
+        return sorted(n - o), sorted(o - n)
+
+    date = datetime.date.today().isoformat()
+    os.makedirs(f"{edir}/work", exist_ok=True)
+    rpath = f"{edir}/work/jswatch-{date}.md"
+    out = [f"# jswatch {a.slug} {date}\n\n",
+           f"Extractor: {method}. Bundles tracked: {len(index)}. "
+           f"Compared with: {prev['ts'] if prev else 'nothing (first run, everything counts as new)'}.\n\n",
+           "## Bundles\n\n",
+           f"New ({len(added_b)}):\n{md_list(added_b, 100)}\n",
+           f"Changed content ({len(changed_b)}):\n{md_list(changed_b, 100)}\n",
+           f"Removed ({len(removed_b)}):\n{md_list(removed_b, 100)}\n"]
+    for title, k in (("Endpoints", "endpoints"), ("GraphQL operations", "gql"), ("Feature flags", "flags"), ("Secrets (masked)", "secrets")):
+        n, r = diff(k)
+        out.append(f"## {title}\n\nNew ({len(n)}):\n{md_list(n)}\nRemoved ({len(r)}):\n{md_list(r)}\n")
+    maps = sorted(f"{u} -> {e['map']['url'][:100]} ({e['map']['files']} sources, {DATA}/jswatch/{a.slug}/src/{e['hash']}/)"
+                  for u, e in index.items() if e.get("map"))
+    if maps:
+        out.append(f"## Source maps\n\nRecovered sources ({len(maps)} bundles; endpoints/secrets/GraphQL/flags above include them):\n{md_list(maps, 100)}\n")
+    nofetch = [u for u in urls if u not in index]
+    if nofetch:
+        out.append(f"## Not fetched\n\n{len(nofetch)} logged bundle URLs have no body (run with --refetch):\n{md_list(sorted(nofetch), 50)}")
+    open(rpath, "w").write("".join(out))
+    en, rn = diff("endpoints")
+    print(f"report: {rpath}\nbundles {len(index)} (+{len(added_b)} ~{len(changed_b)} -{len(removed_b)}), "
+          f"endpoints +{len(en)} -{len(rn)}, gql +{len(diff('gql')[0])}, flags +{len(diff('flags')[0])}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""bootstrap-engagement <platform> <handle>: create engagements/<slug>/ from the official program data.
+
+platform: h1 | it (intigriti) | ywh | bc (bugcrowd, scope from bounty-targets-data only)
+Writes, never overwriting an existing file:
+  scope.yaml          from the platform's structured scope (same format as tools/make-engagements.py)
+  identity.json       User-Agent / header the program asks for (same shape as tools/make-identity.py)
+  rules-current.md    operational summary + the official policy text verbatim
+  program/raw.json    raw API answer (evidence for what the policy said at fetch time)
+  work/policy.md      hunt-high section 0 skeleton, pre-filled with extracted lines to verify
+  secrets/<slug>-accounts.env   empty template, mode 600
+Prints the activation command and the CHANGELOG line. It does NOT activate anything:
+scope.yaml is the authorization boundary and must be read by a human or the hunting agent first.
+"""
+import argparse, base64, datetime as dt, importlib.util, json, os, pathlib, re, sys, time, urllib.error, urllib.request
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ENG, SECRETS = ROOT / "engagements", ROOT / "secrets"
+TOKENS = SECRETS / "platform-tokens.env"
+BTD = pathlib.Path((LEASHED_DATA + "/bounty-targets-data/data"))
+USER = {k: os.environ.get(f"LEASHED_HANDLE_{k.upper()}", "your-handle") for k in ("h1", "it", "ywh", "bc")}  # your handle per platform
+PREFIX = {"h1": "h1-", "it": "intigriti-", "ywh": "ywh-", "bc": "bc-"}
+PLAT_ALIAS = {"h1": "h1", "hackerone": "h1", "it": "it", "intigriti": "it", "ywh": "ywh", "yeswehack": "ywh",
+              "bc": "bc", "bugcrowd": "bc"}
+PLAT_NAME = {"h1": "HackerOne", "it": "Intigriti", "ywh": "YesWeHack", "bc": "Bugcrowd"}
+
+
+def _load(name, file):  # reuse helpers of the sibling tools without touching them
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / file)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+ME = _load("make_engagements", "make-engagements.py")   # host_of, yaml_list
+MI = _load("make_identity", "make-identity.py")         # fill (placeholder substitution)
+
+
+def env():
+    d = {}
+    if TOKENS.exists():
+        for l in TOKENS.read_text().splitlines():
+            if "=" in l and not l.startswith("#"):
+                k, v = l.split("=", 1)
+                d[k.strip()] = v.strip().strip("\"'")
+    return d
+
+
+def get(url, headers=None):
+    for i in range(8):
+        req = urllib.request.Request(url, headers={"Accept": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            body = e.read()[:200]
+            if e.code in (429, 503):  # throttled: wait the time the API names, then retry
+                m = re.search(rb"(\d+) seconds", body)
+                time.sleep(int(m.group(1)) + 2 if m else 10 * (i + 1))
+                continue
+            sys.exit(f"HTTP {e.code} from {url.split('?')[0]} (wrong handle, private program, or bad token)")
+    sys.exit("still throttled after retries: " + url.split("?")[0])
+
+
+# ------------------------------------------------------------- fetchers -> normalized program dict
+# keys: name, url, policy, in_assets[(identifier, note)], out_assets[...], bounty, rps, ua, headers, raw
+def fetch_h1(handle):
+    e = env()
+    if not e.get("H1_API_TOKEN"):
+        sys.exit("H1_API_USER / H1_API_TOKEN missing in secrets/platform-tokens.env")
+    auth = {"Authorization": "Basic " + base64.b64encode(f"{e['H1_API_USER']}:{e['H1_API_TOKEN']}".encode()).decode()}
+    base = f"https://api.hackerone.com/v1/hackers/programs/{handle}"
+    prog = get(base, auth)["attributes"]
+    scopes, url = [], base + "/structured_scopes?page%5Bsize%5D=100"
+    while url:
+        d = get(url, auth)
+        scopes += [x["attributes"] for x in d["data"]]
+        url = d.get("links", {}).get("next")
+    ins = [(s["asset_identifier"], f"{s['asset_type']}, max {s.get('max_severity')}, bounty={s.get('eligible_for_bounty')}")
+           for s in scopes if s.get("eligible_for_submission") and s["asset_type"] in ("URL", "WILDCARD", "API", "OTHER")]
+    outs = [(s["asset_identifier"], s["asset_type"]) for s in scopes
+            if not s.get("eligible_for_submission") and s["asset_type"] in ("URL", "WILDCARD", "API", "OTHER")]
+    other = [f"{s['asset_identifier']} ({s['asset_type']})" for s in scopes if s["asset_type"] not in ("URL", "WILDCARD", "API", "OTHER")]
+    return dict(name=prog["name"], url=f"https://hackerone.com/{handle}", policy=prog.get("policy") or "",
+                in_assets=ins, out_assets=outs, non_web=other, bounty=prog.get("offers_bounties"),
+                launched=prog.get("started_accepting_at"), rps=None, ua=None, headers=[],
+                raw={"program": prog, "structured_scopes": scopes})
+
+
+def fetch_it(handle):
+    e = env()
+    if not e.get("INTIGRITI_TOKEN"):
+        sys.exit("INTIGRITI_TOKEN missing in secrets/platform-tokens.env")
+    auth = {"Authorization": "Bearer " + e["INTIGRITI_TOKEN"]}
+    base, off, match = "https://api.intigriti.com/external/researcher/v1/programs", 0, []
+    while True:
+        d = get(f"{base}?limit=100&offset={off}", auth)
+        match += [r for r in d["records"] if r["handle"] == handle or r["id"] == handle]
+        off += 100
+        if off >= d.get("maxCount", 0) or not d["records"]:
+            break
+    if not match:
+        sys.exit(f"intigriti: no program with handle {handle!r} visible to this token")
+    if len(match) > 1:
+        sys.exit("intigriti: handle is ambiguous, pass the id: " + ", ".join(m["id"] for m in match))
+    d = get(f"{base}/{match[0]['id']}", auth)
+    roe = (d.get("rulesOfEngagement") or {}).get("content") or {}
+    tr = roe.get("testingRequirements") or {}
+    ins, outs, other = [], [], []
+    for x in (d.get("domains") or {}).get("content", []):
+        tier, typ = (x.get("tier") or {}).get("value", ""), (x.get("type") or {}).get("value", "")
+        (outs if "out" in tier.lower() else ins if typ in ("Url", "Wildcard", "Api", "Other") else other).append(
+            (x["endpoint"], f"{typ}, tier {tier}") if typ in ("Url", "Wildcard", "Api", "Other") or "out" in tier.lower()
+            else f"{x['endpoint']} ({typ})")
+    link = match[0].get("webLinks", {}).get("detail", "")
+    m = re.search(r"programs/([^/]+)/([^/]+)/", link)
+    pub = f"https://app.intigriti.com/researcher/programs/{m.group(1)}/{m.group(2)}/detail" if m else link
+    u = USER["it"]
+    hdr = MI.fill(tr.get("requestHeader"), u)
+    return dict(name=d["name"], url=pub, policy=roe.get("description") or "", in_assets=ins, out_assets=outs,
+                non_web=other, bounty=((match[0].get("maxBounty") or {}).get("value") or 0) > 0, launched=None,
+                rps=tr.get("automatedTooling") or None, ua=MI.fill(tr.get("userAgent"), u),
+                headers=[hdr] if hdr else [], raw={"list": match[0], "detail": d})
+
+
+def fetch_ywh(handle):
+    d = get(f"https://api.yeswehack.com/programs/{handle}")
+    ins = [(s["scope"], s.get("scope_type", "")) for s in d.get("scopes", [])
+           if s.get("scope_type") in ("web-application", "api", "other", None)]
+    other = [f"{s['scope']} ({s.get('scope_type')})" for s in d.get("scopes", []) if s.get("scope_type") not in ("web-application", "api", "other", None)]
+    outs = [(o, "") for o in (d.get("out_of_scope") or []) if re.fullmatch(r"\S+", o.strip())]  # free-text lines are not hosts
+    pol = d.get("rules") or ""
+    if d.get("account_access"):
+        pol += "\n\n## Account access\n\n" + d["account_access"]
+    if d.get("non_qualifying_vulnerability"):
+        pol += "\n\n## Non-qualifying vulnerabilities\n\n" + "\n".join(f"- {x}" for x in d["non_qualifying_vulnerability"])
+    grid = d.get("reward_grid_default")
+    if grid:
+        pol += "\n\n## Reward grid (default)\n\n```json\n" + json.dumps(grid) + "\n```"
+    return dict(name=d["title"], url=f"https://yeswehack.com/programs/{handle}", policy=pol,
+                in_assets=ins, out_assets=outs, non_web=other, bounty=d.get("bounty"), launched=None, rps=None,
+                ua=MI.fill(d.get("user_agent"), USER["ywh"]), headers=[], raw=d)
+
+
+def fetch_bc(handle):
+    p = BTD / "bugcrowd_data.json"
+    if not p.exists():
+        sys.exit("bounty-targets-data not cloned; run tools/program-watch once")
+    for e in json.load(open(p)):
+        if e["url"].rstrip("/").rsplit("/", 1)[-1].lower() == handle.lower():
+            ins = [(t.get("target") or t.get("uri") or t.get("name"), t.get("type", "")) for t in e["targets"]["in_scope"]
+                   if t.get("type") in ("website", "api", "other", "web", None)]
+            other = [f"{t.get('target') or t.get('name')} ({t.get('type')})" for t in e["targets"]["in_scope"] if t.get("type") not in ("website", "api", "other", "web", None)]
+            outs = [(t.get("target") or t.get("name"), t.get("type", "")) for t in e["targets"]["out_of_scope"]]
+            pol = ("TODO: Bugcrowd has no hunter API. Open the brief in a logged-in playwright session "
+                   f"(`playwright-cli`, profile `bugcrowd`) at {e['url']} and paste the full brief here, verbatim.\n\n"
+                   f"Public data only: max payout {e.get('max_payout')}, safe harbor {e.get('safe_harbor')}, "
+                   f"allows disclosure {e.get('allows_disclosure')}.")
+            return dict(name=e["name"].strip(), url=e["url"], policy=pol, in_assets=ins, out_assets=outs, non_web=other,
+                        bounty=(e.get("max_payout") or 0) > 0, launched=None, rps=None, ua=None, headers=[], raw=e)
+    sys.exit(f"bugcrowd: handle {handle!r} not in bounty-targets-data (private engagement or wrong handle)")
+
+
+FETCH = {"h1": fetch_h1, "it": fetch_it, "ywh": fetch_ywh, "bc": fetch_bc}
+
+
+# ------------------------------------------------------------- derivations from policy text
+def policy_lines(text, pat, neg=None, maxn=12):
+    out = []
+    for l in re.split(r"\n+", text):
+        s = l.strip(" -*>#\t")
+        if s and re.search(pat, s, re.I) and len(s) < 400 and (neg is None or not re.search(neg, s, re.I)):
+            out.append(s)
+        if len(out) >= maxn:
+            break
+    return out
+
+
+def section(text, head_pat, maxlines=40):
+    """Lines under the first markdown heading matching head_pat, up to the next heading of the same or higher level."""
+    grab, lvl, out = False, 0, []
+    for l in text.split("\n"):
+        m = re.match(r"^\s*(#{1,6})\s", l)
+        if m:
+            if grab and len(m.group(1)) <= lvl:
+                break
+            if not grab and re.search(head_pat, l, re.I):
+                grab, lvl = True, len(m.group(1))
+            continue
+        if grab and l.strip():
+            out.append(l.rstrip())
+        if len(out) >= maxlines:
+            break
+    return out
+
+
+def identity(plat, d):
+    ua, hdr = d["ua"], list(d["headers"])
+    pol = d["policy"]
+    if plat == "h1" and not hdr:
+        m = re.search(r"\b(X-[A-Za-z][A-Za-z0-9-]*)\s*:\s*(\[[^\]\n]*\]|<[^>\n]*>|\{[^}\n]*\}|[^\s`|]+)", pol)
+        val = re.sub(r"^[\[<{].*user.*[\]>}]$", USER["h1"], m.group(2), flags=re.I) if m else None
+        cand = MI.fill(f"{m.group(1)}: {val}", USER["h1"]) if m else None
+        hdr = [cand if cand and re.search(r"bug.?bounty|hackerone|research|bbp", m.group(1), re.I) else f"X-HackerOne-Research: {USER['h1']}"]
+        for u in re.findall(r"User-Agent[^\n`]*`([^`]+)`", pol, re.I):
+            ua = ua or MI.fill(u, USER["h1"])
+    return ua, hdr
+
+
+def rate(d):
+    r = [d["rps"]] if d["rps"] else []
+    for m in re.finditer(r"(\d+)\s*(?:requests?|reqs?)\s*(?:/|per)\s*(?:s\b|sec)", d["policy"], re.I):
+        r.append(int(m.group(1)))
+    return min([2] + r)  # default 2 rps, never raised above that by a policy
+
+
+# ------------------------------------------------------------- writers
+class Out:
+    def __init__(self, dry):
+        self.dry, self.log = dry, []
+
+    def put(self, path, text, mode=None):
+        rel = path.relative_to(ROOT)
+        if path.exists():
+            self.log.append(f"keep   {rel} (exists, not overwritten)")
+            return
+        self.log.append(f"{'would write' if self.dry else 'write '} {rel}")
+        if self.dry:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        if mode:
+            os.chmod(path, mode)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("platform", help="h1 | it | ywh | bc (or hackerone, intigriti, yeswehack, bugcrowd)")
+    ap.add_argument("handle", help="program handle: H1 handle, Intigriti handle (or id), YWH slug, Bugcrowd engagement slug")
+    ap.add_argument("--slug", help="engagement folder name (default: <h1-|intigriti-|ywh-|bc-><handle>)")
+    ap.add_argument("--dry-run", action="store_true", help="fetch and show what would be written, write nothing")
+    a = ap.parse_args()
+    plat = PLAT_ALIAS.get(a.platform.lower()) or sys.exit(f"unknown platform {a.platform!r}")
+    slug = a.slug or (PREFIX[plat] + re.sub(r"[^a-z0-9._-]", "-", a.handle.lower())[:40])
+    d = FETCH[plat](a.handle)
+    today = dt.date.today().isoformat()
+    ed = ENG / slug
+    if (ed / "scope.yaml").exists():
+        print(f"note: {slug}/scope.yaml exists, it will be kept; other missing files are still filled in")
+
+    hosts = sorted({ME.host_of(i) for i, _ in d["in_assets"]} - {None})
+    oos = sorted({ME.host_of(i) for i, _ in d["out_assets"]} - {None})
+    unparsed = [i for i, _ in d["in_assets"] if not ME.host_of(i)]
+    ua, hdr = identity(plat, d)
+    rps = rate(d)
+    pol = d["policy"]
+
+    scope = ("# Authorization boundary. The agent never writes this file.\n"
+             f"# {PLAT_NAME[plat]} {d['name']}; generated {today} by tools/bootstrap-engagement from the official program data. "
+             "Review against rules-current.md before activating.\n"
+             f"target: {'https://' + hosts[0].lstrip('*.') if hosts else ''}\n"
+             f"in_scope:\n{ME.yaml_list(hosts)}\nout_of_scope:\n{ME.yaml_list(oos)}\n"
+             f"rules:\n  rate_limit_rps: {rps}\n  allow_active: true\n  allow_exploit: false\n")
+
+    auto = policy_lines(pol, r"automat|scanner|scanning|fuzz|brute|rate.?limit|requests? per|req/s|\brps\b|\bdos\b|denial")
+    ai = policy_lines(pol, r"\bAI\b|\bLLM\b|artificial intelligence|generative|chatgpt|machine.generated")
+    ident = policy_lines(pol, r"header|user.?agent|X-[A-Z][a-z]+|identif|username|email.*(alias|@)")
+    tdata = policy_lines(pol, r"sandbox|test (account|data|org)|own account|real (payment|card)|credit card|trial|self.?regist|sign.?up|credentials")
+    reward = policy_lines(pol, r"\$\s?\d|€\s?\d|\d\s?(USD|EUR)|bounty|reward|\|\s*(low|medium|high|critical)", maxn=20)
+    excl = section(pol, r"out.of.scope|non.?qualifying|excluded|not eligible|ineligible|exclusions|do not report|not.?(a )?vulnerabilit")
+    oos_lines = [f"- `{i}` ({n})" if n else f"- `{i}`" for i, n in d["out_assets"]]
+
+    def bl(items):
+        return "\n".join(f"- {x}" for x in items) if items else "- (nothing extracted; read rules-current.md)"
+
+    rules = (f"# {d['name']} ({PLAT_NAME[plat]}) - current rules\n"
+             f"Fetched {today} via {PLAT_NAME[plat]} {'API' if plat != 'bc' else 'bounty-targets-data (public)'} by tools/bootstrap-engagement. "
+             f"Raw: program/raw.json. Program page: {d['url']}\n\n"
+             "## Operational summary (extracted by script, verify against the full text)\n"
+             f"- Offers bounties: {d['bounty']}" + (f"; accepting since {d['launched']}" if d["launched"] else "") + "\n"
+             f"- Identity: User-Agent `{ua}`; headers {hdr or 'none found'}\n"
+             f"- Rate limit used in scope.yaml: {rps} rps (default 2, lowered only if the program states less)\n"
+             f"- In scope web assets ({len(hosts)}): {', '.join(hosts[:12])}{' ...' if len(hosts) > 12 else ''}\n"
+             f"- Not web / not parsed (not in scope.yaml): {', '.join((d['non_web'] + unparsed)[:12]) or 'none'}\n\n"
+             "## Full policy text (verbatim)\n\n" + (pol.strip() or "(empty)") + "\n")
+
+    policy_md = (f"# {d['name']} - policy gate (hunt-high section 0)\n"
+                 f"Skeleton generated {today}. Every section below was pre-filled by keyword extraction from rules-current.md: "
+                 "read the full text, correct it, and replace TODO before the first request.\n\n"
+                 "## Out-of-scope assets (verbatim)\n" + ("\n".join(oos_lines) or "- none listed") + "\n\n"
+                 "## Excluded vulnerability classes (verbatim, where findings get closed as Informative)\n"
+                 "TODO: confirm complete.\n" + (("\n".join(excl)) if excl else "- (no matching section found)") + "\n\n"
+                 "## Automation, scanner, rate-limit clauses\nTODO: decide manual-speed only vs allowed tools.\n" + bl(auto) + "\n\n"
+                 "## AI-use disclosure\nTODO: required? (none found means not stated, check the platform rules too)\n" + bl(ai) + "\n\n"
+                 "## Required headers / identity / accounts\n" + f"- identity.json: UA `{ua}`, headers {hdr}\n" + bl(ident) + "\n\n"
+                 "## Test-data rules (sandbox, max orgs, real payments)\n" + bl(tdata) + "\n\n"
+                 "## Reward grid: classes that pay High/Critical here\nTODO: pick the classes to spend time on.\n" + bl(reward) + "\n")
+
+    pre = re.sub(r"[^A-Z0-9]", "_", slug.upper())
+    acc = (f"# {d['name']} test accounts ({PLAT_NAME[plat]}). Fill in after signup; never commit, mode 600.\n"
+           + "".join(f"{pre}_{r}_{k}=\n" for r in "AB" for k in ("EMAIL", "PASSWORD")))
+
+    o = Out(a.dry_run)
+    o.put(ed / "scope.yaml", scope)
+    o.put(ed / "identity.json", json.dumps({"user_agent": ua, "headers": hdr}, indent=1) + "\n")
+    o.put(ed / "rules-current.md", rules)
+    o.put(ed / "program/raw.json", json.dumps(d["raw"], indent=1, default=str))
+    o.put(ed / "work/policy.md", policy_md)
+    o.put(SECRETS / f"{slug}-accounts.env", acc, 0o600)
+    if not a.dry_run:
+        (ed / "findings").mkdir(parents=True, exist_ok=True)
+    print("\n".join(o.log))
+    print(f"\n{d['name']}: {len(hosts)} in-scope hosts, {len(oos)} out-of-scope hosts, rate {rps} rps, bounty={d['bounty']}")
+    print("NOT activated. Review engagements/%s/scope.yaml + rules-current.md, then activate:\n" % slug)
+    print(f"  ln -s ../engagements/{slug} {ROOT}/active/{slug}\n")
+    print("CHANGELOG line to append to active/CHANGELOG.md:\n")
+    print(f"- {dt.datetime.now():%Y-%m-%d %H:%M:%S} <role>: activated {slug} ({PLAT_NAME[plat]} {d['name']}; "
+          f"scope from official program data via tools/bootstrap-engagement; {len(hosts)} hosts, {rps} rps)")
+
+
+if __name__ == "__main__":
+    main()

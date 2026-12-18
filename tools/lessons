@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""lessons: feed of closed-report outcomes (duplicate / informative / N/A / not reproducible), grouped by program
+and vuln class, one line why each. Local files only, no network.
+
+    tools/lessons build        rebuild notes/lessons.md from submit-watch's state.json (platform report states,
+                               ${LEASHED_DATA:-./data}/submit-watch/state.json) + findings/*/finding.yaml
+    tools/lessons [--top] [-n 10] [--program X]
+                               print the N most relevant lines of notes/lessons.md (SessionStart-safe: reads one
+                               file, < 2 s). Relevance: program of an active engagement (active/ symlinks) or
+                               --program, then same platform, then newest.
+
+Sources: report outcomes come from state.json (written by tools/submit-watch). The "why" comes from the matching
+finding.yaml (counterevidence); without one it is the generic meaning of the outcome, marked (generic).
+finding.yaml outcomes of filed reports that state.json lacks (e.g. HackerOne when its API was down) are added too.
+"""
+import json
+import os
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+import re
+import sys
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+OUT = os.path.join(ROOT, "notes", "lessons.md")
+STATE = (LEASHED_DATA + "/submit-watch/state.json")
+
+OUTCOME = {"duplicate": "duplicate", "informative": "informative", "informational": "informative",
+           "not_applicable": "N/A", "not-applicable": "N/A", "na": "N/A", "spam": "N/A", "won't fix": "informative",
+           "wont_fix": "informative", "not_reproducible": "not_reproducible", "not-reproducible": "not_reproducible"}
+GENERIC = {"duplicate": "someone reported the same root cause first (generic)",
+           "informative": "program saw no security impact or treats it as intended (generic)",
+           "N/A": "program judged it not applicable / out of policy (generic)",
+           "not_reproducible": "triager could not reproduce from the report (generic)"}
+CLASSES = [  # first match wins; matched on finding title + platform title + why
+    ("stale-credential", r"removed|remov(al|ing)|revok|surviv|offboard|keeps? (working|reading|access)|after .{0,20}(removal|deactivat)"),
+    ("business-logic", r"discount|coupon|price|checkout|payment|quota|limit bypass"),
+    ("identity/signup", r"sign.?up|registration|invit|pending.?verification|email address|\bsaml\b|\bsso\b|\blogin\b|account takeover"),
+    ("secret-exposure", r"secret|decrypt|credential|api key|signing|private key"),
+    ("idor", r"\bidor\b|parameter \"?id\b|other users?'|another (user|teammate)'s"),
+    ("access-control", r"."),
+]
+STOP = set("a an the of on to in for and or via by with through any can its it is are be that this from as at".split())
+
+
+def words(t):
+    return {w for w in re.findall(r"[a-z0-9]+", (t or "").lower()) if w not in STOP and len(w) > 2}
+
+
+def sim(a, b):
+    A, B = words(a), words(b)
+    return len(A & B) / max(1, min(len(A), len(B)))
+
+
+def vclass(text):
+    for name, rx in CLASSES:
+        if re.search(rx, text or "", re.I):
+            return name
+    return "access-control"
+
+
+def norm_prog(p):
+    p = (p or "").lower()
+    p = re.sub(r"\b(security|bug bounty|bugbounty|public|program(me)?|mbb|bbp|vdp|web applications|international|inc|gmbh)\b", " ", p)
+    p = re.sub(r"[^a-z0-9]+", "-", p).strip("-")
+    return p.split("-")[0] if p else "?"
+
+
+def findings():
+    from dash_lib import fyaml
+    out = []
+    for d in fyaml.finding_dirs(ROOT):
+        y = fyaml.read(d)
+        if y:
+            y["_path"] = os.path.relpath(d, ROOT)
+            out.append(y)
+    return out
+
+
+def build():
+    try:
+        st = json.load(open(STATE))
+    except (OSError, ValueError) as e:
+        st = {"reports": {}}
+        print(f"lessons: state.json unreadable ({e}); using finding.yaml only", file=sys.stderr)
+    fs = findings()
+    filed = [f for f in fs if f.get("report_state") not in ("", "none")]
+    rows, used = [], set()
+    for r in (st.get("reports") or {}).values():
+        best, score = None, 0.0
+        for f in filed:
+            if f.get("platform") != r.get("platform"):
+                continue
+            s = sim(f.get("title"), r.get("title")) + (0.5 if norm_prog(f.get("program")) == norm_prog(r.get("program")) else 0)
+            if s > score:
+                best, score = f, s
+        f = best if score >= 0.8 else None
+        if f is None:  # titles differ (platform forms rewrite them): accept the only filed finding of that program
+            same = [x for x in filed if x.get("platform") == r.get("platform") and x["id"] not in used
+                    and norm_prog(x.get("program")) == norm_prog(r.get("program"))]
+            f = same[0] if len(same) == 1 else None
+        out = OUTCOME.get(str(r.get("status", "")).lower())
+        if not out and f:
+            out = OUTCOME.get(f.get("status", ""))
+        if not out:
+            continue
+        if f:
+            used.add(f["id"])
+        rows.append(dict(date=(r.get("updated") or "")[:10], platform=r["platform"],
+                         program=f["program"] if f else norm_prog(r.get("program")), outcome=out,
+                         title=(f or {}).get("title") or r.get("title", ""), ptitle=r.get("title", ""),
+                         why=(f or {}).get("counterevidence") or GENERIC[out],
+                         fid=(f or {}).get("id", ""), src="platform"))
+    for f in filed:
+        out = OUTCOME.get(f.get("status", ""))
+        if not out or f["id"] in used:
+            continue
+        rows.append(dict(date="", platform=f.get("platform", ""), program=f.get("program", ""), outcome=out,
+                         title=f.get("title", ""), ptitle="", why=f.get("counterevidence") or GENERIC[out],
+                         fid=f["id"], src="finding.yaml"))
+    for r in rows:
+        r["cls"] = vclass(" ".join((r["title"], r["ptitle"], r["why"])))
+    progs = sorted({r["program"] for r in rows})
+    L = ["# Lessons from closed reports",
+         "",
+         "Generated by `tools/lessons build` (no network) from submit-watch state.json + findings/*/finding.yaml. "
+         "Do not edit by hand; fix the finding.yaml (counterevidence = why) and rebuild. "
+         "Session start: `tools/lessons` prints the 10 most relevant lines.",
+         "",
+         "Line format: `- date | platform/program | class | outcome | title | why: ... [finding]`",
+         ""]
+    for p in progs:
+        L.append(f"## {p}")
+        for r in sorted((r for r in rows if r["program"] == p), key=lambda r: (r["cls"], r["date"])):
+            t = re.sub(r"\s+", " ", r["title"]).strip()
+            L.append(f"- {r['date'] or '-'} | {r['platform']}/{r['program']} | {r['cls']} | {r['outcome']} | "
+                     f"{t[:90]} | why: {re.sub(r'[|]', '/', r['why'])}" + (f" [{r['fid']}]" if r["fid"] else "")
+                     + (" (finding.yaml only)" if r["src"] == "finding.yaml" else ""))
+        L.append("")
+    L.append("## By vuln class")
+    for c in sorted({r["cls"] for r in rows}):
+        rs_ = [r for r in rows if r["cls"] == c]
+        cnt = {}
+        for r in rs_:
+            cnt[r["outcome"]] = cnt.get(r["outcome"], 0) + 1
+        L.append(f"- {c}: {len(rs_)} closed (" + ", ".join(f"{v} {k}" for k, v in sorted(cnt.items())) + "): "
+                 + ", ".join(sorted({r["program"] for r in rs_})))
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w") as fh:
+        fh.write("\n".join(L) + "\n")
+    print(f"lessons: {len(rows)} closed report(s), {len(progs)} program(s) -> {os.path.relpath(OUT, ROOT)}")
+
+
+def active():
+    progs, plats = set(), set()
+    pl = {"h1": "HackerOne", "bc": "Bugcrowd", "ywh": "YesWeHack", "intigriti": "Intigriti", "hp": "HackenProof"}
+    try:
+        for n in os.listdir(os.path.join(ROOT, "active")):
+            p = os.path.join(ROOT, "active", n)
+            if os.path.islink(p):
+                s = os.path.basename(os.path.realpath(p))
+                if "-" in s:
+                    progs.add(s.split("-", 1)[1].lower())
+                    plats.add(pl.get(s.split("-")[0], ""))
+    except OSError:
+        pass
+    return progs, plats
+
+
+def top(n, program):
+    try:
+        lines = [l.rstrip("\n") for l in open(OUT) if l.startswith("- ") and " | why: " in l]
+    except OSError:
+        print("lessons: notes/lessons.md missing (run tools/lessons build)")
+        return
+    progs, plats = active()
+    if program:
+        progs = {program.lower()}
+
+    def score(l):
+        f = [x.strip() for x in l[2:].split(" | ")]
+        plat, _, prog = f[1].partition("/")
+        s = 0
+        if any(p == prog.lower() or p.startswith(prog.lower() + "-") or prog.lower().startswith(p) for p in progs if p):
+            s += 100
+        if plat in plats:
+            s += 10
+        return (s, f[0])
+    for l in sorted(lines, key=score, reverse=True)[:n]:
+        print(l)
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return
+    if a[:1] == ["build"]:
+        build()
+        return
+    n, prog = 10, None
+    if "-n" in a:
+        n = int(a[a.index("-n") + 1])
+    if "--program" in a:
+        prog = a[a.index("--program") + 1]
+    top(n, prog)
+
+
+if __name__ == "__main__":
+    main()

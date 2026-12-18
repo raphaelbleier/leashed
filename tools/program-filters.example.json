@@ -1,0 +1,22 @@
+{
+  "_comment": "Copy to tools/program-filters.json (or point LEASHED_PROGRAM_FILTERS at it). Entries are regex fragments matched against the program handle/name; the values below are placeholders.",
+  "alias_rejected": [
+    "example-program-a"
+  ],
+  "bigtech": [
+    "example-bigcorp",
+    "example-megacorp\\w*",
+    "google",
+    "alphabet",
+    "microsoft",
+    "apple",
+    "meta",
+    "amazon",
+    "aws",
+    "openai"
+  ],
+  "crypto_names": [
+    "example-exchange",
+    "example-wallet"
+  ]
+}

@@ -1,0 +1,8 @@
+#!/bin/bash
+# Agent $SHELL. An agent runner (e.g. opencode) runs its bash tool as "$SHELL [-l] -c <command>";
+# this runs <command> inside bb-toolbox, whose only route out is the VPN tunnel.
+# Named "bash" because opencode only accepts shells it recognises by name.
+# Rewriting the command in the plugin instead leaked "docker exec ..." into
+# the model's history, which it then copied and nested.
+cmd="${@: -1}"
+exec /usr/bin/docker exec -i -w "$PWD" bb-toolbox bash -lc "$cmd"

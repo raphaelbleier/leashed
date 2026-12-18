@@ -6,15 +6,29 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-party material
 --------------------
 
-skills/hunt-idor/SKILL.md is adapted from the "hunt-idor" skill of Claude-BugHunter
+skills/hunt-idor, hunt-api-misconfig, hunt-ato, hunt-auth-bypass, hunt-business-logic, hunt-cors,
+hunt-graphql, hunt-jwt-crypto, hunt-mfa-bypass, hunt-oauth, hunt-race-condition, hunt-ssrf and
+hunt-xss (each SKILL.md) are adapted from the skills of the same name in Claude-BugHunter
 (https://github.com/elementalsouls/Claude-BugHunter), by Sachin Sharma (elementalsouls).
-Claude-BugHunter is dual-licensed: code under the MIT License, documentation and skill
-content under Creative Commons Attribution 4.0 International (CC BY 4.0). The skill text
-used here falls under CC BY 4.0. The upstream licence text is in
-third_party/claude-bughunter/LICENSE-CONTENT and the upstream NOTICE is in
-third_party/claude-bughunter/NOTICE. Changes made: company names, public report numbers and
-payout figures were removed, a credit header was added, and cross-references were left as
-in the source. The upstream MIT-licensed code is not included in this repository.
+Claude-BugHunter is dual-licensed: code under the MIT License, documentation and skill content
+under Creative Commons Attribution 4.0 International (CC BY 4.0). The skill text used here falls
+under CC BY 4.0. The upstream licence text is in third_party/claude-bughunter/LICENSE-CONTENT and
+the upstream NOTICE in third_party/claude-bughunter/NOTICE. Changes made: commands and procedures
+were rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band
+callback services), company names, report numbers and payouts were removed from hunt-idor,
+programme-specific references were removed, and a credit header was added to each file.
+The upstream MIT-licensed code is not included in this repository.
+
+third_party/trailofbits-skills/{differential-review,regression-hunt,variant-analysis,semgrep-rule-creator}
+are copies of skills from the Trail of Bits skills repository (https://github.com/trailofbits/skills,
+commit 149d7b21f4067765b82e67029730b42d228ef4b4), licensed under CC BY-SA 4.0. The licence text is in the LICENSE file of each
+directory. Changes: differential-review/SKILL.md has one added paragraph; the regression-hunt
+coordinator SKILL.md was moved to the skill root and its links adjusted; plugin metadata, evals and
+agents/openai.yaml were left out; all other included files are unchanged. These copies are shared
+under CC BY-SA 4.0 (ShareAlike applies to those directories only). Not endorsed by Trail of Bits.
+skills/hunt-advanced, hunt-ai-agents, hunt-chains, hunt-identity-tenancy, hunt-integrations and
+authz-source-audit are original to this project. They cite public research by link and include no
+copied text.
 
 skills/triage-validation/SKILL.md condenses ideas from the vulnerability triage brocards
 published in the Trail of Bits skills repository (https://github.com/trailofbits/skills).
@@ -22,4 +36,4 @@ That repository is licensed under Creative Commons Attribution-ShareAlike 4.0
 International (CC BY-SA 4.0). The text here restates the ideas of brocards #2, #4 and #5
 in new words and copies no passages.
 
-The remaining skills, hooks, tools and documents are original to this project.
+The remaining hooks, tools and documents are original to this project.

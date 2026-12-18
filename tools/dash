@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Local read-only dashboard.  tools/dash serve [--port N] | tools/dash build [--out DIR]
+
+serve: HTTP on 127.0.0.1 only, GET only, Host check, CSP. build: static copy (default
+${LEASHED_DATA:-./data}/dash/) that works from file://. No network, no secrets/, no writes to the repo.
+"""
+import argparse
+import http.server
+import os
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+import shutil
+import sys
+import urllib.parse
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from dash_lib import render  # noqa: E402
+
+STATIC = os.path.join(HERE, "dash_static")
+STATIC_OK = {"style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8"}
+HOST, DEFAULT_PORT = "127.0.0.1", 8787
+OUT_DEFAULT = (LEASHED_DATA + "/dash")
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    server_version = "bbdash"
+    sys_version = ""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8", extra=()):
+        b = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(b)
+
+    def _host_ok(self):
+        p = self.server.server_address[1]
+        return self.headers.get("Host", "") in (f"127.0.0.1:{p}", f"localhost:{p}")
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden host", "text/plain; charset=utf-8")
+        u = urllib.parse.urlsplit(self.path)
+        name = u.path.lstrip("/") or "index.html"
+        if name.startswith("static/") and name[7:] in STATIC_OK:
+            with open(os.path.join(STATIC, name[7:]), "rb") as f:
+                return self._send(200, f.read(), STATIC_OK[name[7:]])
+        fn = render.ROUTES.get(name)
+        if not fn:
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        q = {k: v[0][:200] for k, v in urllib.parse.parse_qs(u.query).items()}
+        try:
+            return self._send(200, fn(q))
+        except Exception as e:  # never leak paths or tracebacks
+            sys.stderr.write(f"render error {name}: {e!r}\n")
+            return self._send(500, "render error", "text/plain; charset=utf-8")
+
+    def _no(self):
+        if not self._host_ok():
+            return self._send(403, "forbidden host", "text/plain; charset=utf-8")
+        self._send(405, "read-only", "text/plain; charset=utf-8", [("Allow", "GET")])
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_TRACE = _no
+
+    def __getattr__(self, name):  # any other method (PROPFIND, ...) -> same 405 with the same headers
+        if name.startswith("do_"):
+            return self._no
+        raise AttributeError(name)
+
+    def send_error(self, code, message=None, explain=None):  # parse errors etc.: keep security headers
+        try:
+            self._send(code, "error", "text/plain; charset=utf-8")
+        except Exception:
+            pass
+        self.close_connection = True
+
+
+def serve(port):
+    srv = http.server.ThreadingHTTPServer((HOST, port), H)  # bind first: a lost race exits before the pidfile is touched
+    pidf = os.environ.get("LEASHED_DASH_PIDFILE")
+    if pidf:
+        with open(pidf, "w") as f:
+            f.write(str(os.getpid()))
+    print(f"bb dash on http://{HOST}:{port}/", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def build(out):
+    os.makedirs(os.path.join(out, "static"), exist_ok=True)
+    for n in STATIC_OK:
+        shutil.copy(os.path.join(STATIC, n), os.path.join(out, "static", n))
+    for name, fn in render.ROUTES.items():
+        html = fn({})
+        if name == "traffic.html":  # no server in file:// mode: the filter form cannot submit
+            import re
+            html = re.sub(r"<form class=\"bar\".*?</form>", "", html, flags=re.S)
+        with open(os.path.join(out, name), "w", encoding="utf-8") as f:
+            f.write(html)
+    print(f"built {len(render.ROUTES)} pages in {out}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--port", type=int, default=DEFAULT_PORT)
+    b = sub.add_parser("build")
+    b.add_argument("--out", default=OUT_DEFAULT)
+    a = ap.parse_args()
+    serve(a.port) if a.cmd == "serve" else build(a.out)
+
+
+if __name__ == "__main__":
+    main()

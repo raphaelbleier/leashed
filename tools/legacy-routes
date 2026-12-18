@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""legacy-routes <slug>: historical routes of the in-scope hosts that today's client no longer calls.
+
+    tools/legacy-routes <slug>            # substring match on engagements/<slug>, e.g. example
+    tools/legacy-routes <slug> --refresh  # ignore the 1 d cache
+    tools/legacy-routes <slug> --cap 30   # routes kept per host (default 30)
+    tools/legacy-routes <slug> --no-write # print only
+
+Only talks to web.archive.org (Wayback CDX API) with the host python, like tools/dupcheck and
+tools/gate-score: archive.org is an allowed non-target host, no request ever goes to a target.
+Per host in engagements/<slug>/scope.yaml `in_scope` (a leading "*." means the whole domain):
+CDX collapse=urlkey, status 200, static assets dropped; then every path is compared with the routes
+the engagement already knows (work/openapi*, work/surface.md, work/jswatch-*.md, the engagement's
+proxylog lines). What is left, ranked (ids, /api/vN, guest/public/share/embed/export first), is
+written to engagements/<slug>/work/legacy-routes.md. The hunter tests it through the chain, one request
+per route and identity (hunt-high 1c). The tool never tests a route itself.
+"""
+import argparse, datetime as dt, glob, hashlib, json, os, pathlib, re, sys, time, urllib.parse, urllib.request
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CACHE = pathlib.Path(os.environ.get("LEASHED_LEGACY_CACHE", (LEASHED_DATA + "/legacy-routes")))
+PROXYLOG = pathlib.Path((LEASHED_DATA + "/proxylog"))
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) bb-legacy-routes", "Accept": "application/json"}
+STATIC = re.compile(r"\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot|mp4|webm|mp3|pdf|zip|gz|txt|xml|webmanifest|json\.gz)$", re.I)
+STATIC_DIR = re.compile(r"^/(static|assets|_next|dist|build|images?|img|fonts?|css|js|wp-(content|includes)|cdn-cgi)/", re.I)
+HOT = re.compile(r"/(guest|public|share|shared|embed|export|download|invite|token|admin|internal|legacy|old|v0|v1|beta|debug)(/|$)|/api/v?\d", re.I)
+ID = re.compile(r"^(\d{2,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{12,}|[0-9a-f]{16,}|\{[^}]*\}|:[A-Za-z_]+)$", re.I)
+
+
+def norm(path):
+    path = urllib.parse.unquote(path.split("?")[0].split("#")[0])
+    segs = ["{}" if ID.match(s) else s.lower() for s in path.split("/") if s]
+    return "/" + "/".join(segs)
+
+
+def scope_hosts(slug_dir):
+    hosts, on = [], False
+    for line in (slug_dir / "scope.yaml").read_text().splitlines():
+        if re.match(r"^\S", line):
+            on = line.startswith("in_scope:")
+            continue
+        m = re.match(r"^\s*-\s*[\"']?([^\s\"'#]+)", line)
+        if on and m and "." in m.group(1):
+            h = m.group(1).replace("https://", "").replace("http://", "").split("/")[0]
+            hosts.append(h)
+    return sorted(set(hosts))
+
+
+def cdx(host):
+    wild = host.startswith("*.")
+    h = host[2:] if wild else host
+    q = {"url": h, "output": "json", "fl": "original,timestamp", "filter": "statuscode:200", "collapse": "urlkey", "limit": "8000"}
+    if wild:
+        q["matchType"] = "domain"
+    else:
+        q["url"] = h + "/*"
+    url = "https://web.archive.org/cdx/search/cdx?" + urllib.parse.urlencode(q)
+    f = CACHE / (hashlib.sha1(url.encode()).hexdigest() + ".json")
+    if f.exists() and not ARGS.refresh and time.time() - f.stat().st_mtime < 86400:
+        return json.loads(f.read_text())
+    CACHE.mkdir(parents=True, exist_ok=True)
+    for i in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                d = json.loads(r.read() or "[]")
+            f.write_text(json.dumps(d))
+            time.sleep(1.5)
+            return d
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                time.sleep(8 * (i + 1)); continue
+            return None
+        except Exception:
+            time.sleep(4)
+    return None
+
+
+def known_routes(slug_dir):
+    known, src = set(), []
+    work = slug_dir / "work"
+    files = [p for pat in ("openapi*", "surface.md", "jswatch-*.md") for p in glob.glob(str(work / pat))]
+    for p in files:
+        try:
+            txt = pathlib.Path(p).read_text(errors="replace")
+        except OSError:
+            continue
+        src.append(os.path.basename(p))
+        for m in re.finditer(r"(?<![\w:/.])(/[A-Za-z0-9_\-./{}:%]{2,})", txt):
+            known.add(norm(m.group(1)))
+    slug = slug_dir.name
+    n = 0
+    for lg in sorted(glob.glob(str(PROXYLOG / "proxy-*.jsonl"))):
+        with open(lg, errors="replace") as fh:
+            for line in fh:
+                if slug not in line:
+                    continue
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                if j.get("ev") == "response" and slug in str(j.get("engagement", "")):
+                    known.add(norm(urllib.parse.urlsplit(j["url"]).path)); n += 1
+    src.append(f"proxylog ({n} responses)")
+    return known, src
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("slug"); ap.add_argument("--cap", type=int, default=30)
+    ap.add_argument("--refresh", action="store_true"); ap.add_argument("--no-write", action="store_true")
+    ARGS = ap.parse_args()
+    cands = [p for p in sorted((ROOT / "engagements").iterdir()) if ARGS.slug in p.name and (p / "scope.yaml").exists()]
+    if len(cands) != 1:
+        sys.exit(f"slug '{ARGS.slug}' matches {len(cands)} engagements: {[c.name for c in cands]}")
+    eng = cands[0]
+    hosts = scope_hosts(eng)
+    known, src = known_routes(eng)
+    L = [f"# Legacy routes: {eng.name}", "",
+         f"Generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by tools/legacy-routes. Source: Wayback CDX (200, collapsed). No target request was made.",
+         f"Known routes subtracted: {len(known)} from {', '.join(src)}.", "",
+         "Test per `hunt-high` 1c / R1: positive control on one live route, then per route anon, A, B (B against A's object id), one request each through the chain. Log Set-Cookie and tokens in every response.", ""]
+    total = 0
+    for h in hosts:
+        rows = cdx(h)
+        if rows is None:
+            L += [f"## {h}", "- CDX query failed (rate limit or network); rerun later.", ""]; continue
+        seen, keep = set(), []
+        for orig, ts in rows[1:]:
+            u = urllib.parse.urlsplit(orig)
+            if not u.path or u.path == "/" or STATIC.search(u.path) or STATIC_DIR.match(u.path):
+                continue
+            k = (u.hostname or h, norm(u.path))
+            if k in seen or k[1] in known:
+                continue
+            seen.add(k)
+            keep.append((0 if HOT.search(u.path) else 1, 0 if "{}" in k[1] else 1, k[0], u.path + ("?" + u.query[:60] if u.query else ""), ts[:8]))
+        keep.sort()
+        L += [f"## {h}", f"{len(rows) - 1 if rows else 0} archived URLs, {len(keep)} not known today, first {min(len(keep), ARGS.cap)} shown (hot paths and id-shaped first).", ""]
+        L += [f"- `{host}{p}` (last seen {ts})" for _, _, host, p, ts in keep[:ARGS.cap]] or ["- none"]
+        L.append("")
+        total += min(len(keep), ARGS.cap)
+    text = "\n".join(L) + "\n"
+    print(text)
+    if not ARGS.no_write:
+        (eng / "work" / "legacy-routes.md").write_text(text)
+        print(f"wrote {eng.relative_to(ROOT)}/work/legacy-routes.md ({total} routes)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

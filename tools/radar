@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""radar: freshness radar. What changed in the last day on programs we can hunt? Writes notes/radar/YYYY-MM-DD.md.
+
+Stages (all platform / registry / archive / local, never a target host):
+  scope      bounty-targets-data (git pull, hourly upstream) diffed against our own snapshot: targets added/removed on
+             programs we have an engagement for (fast lane, no 10-min bbscope poll), plus brand-new programs.
+             --bbscope-tsv DIR also diffs the newest program-watch bbscope snapshot (h1.tsv / it.tsv, private programs included).
+  intigriti  Researcher API GET /programs/activities (scope/ROE changes) when INTIGRITI_TOKEN is in secrets/platform-tokens.env;
+             without a PAT the stage is a stub and the digest says so.
+  vendor     notes/radar/watch.json (per engagement slug): GitHub releases (gh api), npm / PyPI latest version,
+             APK version (apkeep -l), Wayback CDX captures of a vendor changelog URL (archive.org, not the vendor).
+             The vendor's own site / RSS is NOT fetched: that would be target traffic.
+  schema     engagements/*/work/openapi*.{yaml,json} (tools/proxylog2openapi output) and ${LEASHED_DATA:-./data}/gql/*.json
+             (tools/gql-recover output, newest vs previous per host): oasdiff changelog / graphql-inspector diff against the copy
+             stored on the previous run.
+First time a source/key is seen it is stored as a baseline and reported as such, not as a change.
+Ranking: new surface on an engaged program first (score printed), then new programs, removals, schema/vendor noise.
+Only LISTS: it never creates or activates an engagement.
+
+  tools/radar                       # all stages, writes notes/radar/<today>.md (merged with earlier runs of the day)
+  tools/radar --only scope,schema   # subset
+  tools/radar --no-update --dry-run # no git pull, do not touch state, print digest to stdout
+  tools/radar diff OLD NEW          # glue only: oasdiff (OpenAPI yaml/json) or graphql-inspector (.graphql / introspection json)
+State and diff copies: ${LEASHED_DATA:-./data}/radar/. Binaries: ${LEASHED_DATA:-./data}/{bin/oasdiff,npm,cargo-root}.
+"""
+import argparse, datetime as dt, fcntl, glob, json, os, pathlib, re, shutil, subprocess, sys, urllib.parse, urllib.request, urllib.error
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DATA = pathlib.Path(os.environ.get("LEASHED_DATA", LEASHED_DATA))
+RAD = pathlib.Path(os.environ.get("LEASHED_RADAR_DIR", DATA / "radar"))
+BTD = DATA / "bounty-targets-data"
+STATE = pathlib.Path(os.environ.get("LEASHED_RADAR_STATE", RAD / "state.json"))
+OUTDIR = pathlib.Path(os.environ.get("LEASHED_RADAR_OUT", ROOT / "notes/radar"))
+WATCH = OUTDIR / "watch.json"
+TOKENS = ROOT / "secrets/platform-tokens.env"
+OASDIFF = os.environ.get("OASDIFF", str(DATA / "bin/oasdiff"))
+GQLINSP = os.environ.get("GQLINSPECTOR", str(DATA / "npm/node_modules/.bin/graphql-inspector"))
+APKEEP = os.environ.get("APKEEP", str(DATA / "cargo-root/bin/apkeep"))
+GQLDIR = DATA / "gql"
+PREFIX = {"h1-": "h1", "intigriti-": "it", "ywh-": "ywh", "bc-": "bc"}
+NOW = dt.datetime.now(dt.timezone.utc)
+TODAY = NOW.date().isoformat()
+STAGES = ("scope", "intigriti", "vendor", "schema")
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def load_env(p):
+    env = {}
+    if p.exists():
+        for line in p.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def http_json(url, headers=None, timeout=30):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "bb-radar", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def run(cmd, timeout=120, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+# ---------------------------------------------------------------- engagements
+def engagements():
+    """slug -> program key 'plat:handle'. bc handle comes from the rules-current.md title line."""
+    out = {}
+    for d in sorted((ROOT / "engagements").iterdir()):
+        slug = d.name
+        if not (d / "scope.yaml").exists():
+            continue
+        for pre, plat in PREFIX.items():
+            if slug.startswith(pre):
+                h = slug[len(pre):]
+                if plat == "bc":
+                    f = d / "rules-current.md"
+                    m = re.search(r"bugcrowd\.com/(?:engagements|[^/\s]+)/([^/\s)]+)", f.read_text(errors="ignore")[:400]) if f.exists() else None
+                    h = m.group(1) if m else h
+                out[slug] = f"{plat}:{h.lower()}"
+                break
+    return out
+
+
+# ---------------------------------------------------------------- state / items
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {"scope": {}, "versions": {}, "intigriti": {}, "specs": {}}
+
+
+def save_state(st):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=1, sort_keys=True))
+    tmp.replace(STATE)
+
+
+def item(items, score, kind, slug, title, detail=""):
+    items.append({"score": score, "kind": kind, "slug": slug, "title": title, "detail": detail, "t": NOW.strftime("%H:%M")})
+
+
+# ---------------------------------------------------------------- scope
+def btd_programs():
+    """key -> {name, targets[], bounty}"""
+    P = {}
+    def load(n):
+        try:
+            return json.loads((BTD / f"data/{n}_data.json").read_text())
+        except Exception:
+            return []
+    for p in load("hackerone"):
+        t = [x.get("asset_identifier", "") for x in p.get("targets", {}).get("in_scope", [])]
+        P["h1:" + p["handle"].lower()] = {"name": p.get("name"), "targets": t, "bounty": bool(p.get("offers_bounties")), "url": p.get("url")}
+    for p in load("intigriti"):
+        t = [x.get("endpoint", "") for x in p.get("targets", {}).get("in_scope", [])]
+        mb = (p.get("max_bounty") or {}).get("value") or 0
+        P["it:" + p["handle"].lower()] = {"name": p.get("name"), "targets": t, "bounty": mb > 0, "url": p.get("url")}
+    for p in load("yeswehack"):
+        t = [x.get("target", "") for x in p.get("targets", {}).get("in_scope", [])]
+        P["ywh:" + p["id"].lower()] = {"name": p.get("name"), "targets": t, "bounty": (p.get("max_bounty") or 0) > 0, "url": f"https://yeswehack.com/programs/{p['id']}"}
+    for p in load("bugcrowd"):
+        t = [x.get("target") or x.get("name") or "" for x in p.get("targets", {}).get("in_scope", [])]
+        P["bc:" + p["url"].rstrip("/").rsplit("/", 1)[-1].lower()] = {"name": p.get("name"), "targets": t, "bounty": (p.get("max_payout") or 0) > 0, "url": p.get("url")}
+    return P
+
+
+def tsv_programs(d):
+    """newest program-watch bbscope snapshot: h1.tsv / it.tsv, rows target\\tcategory\\tprogram-url"""
+    P = {}
+    for plat, f in (("h1", "h1.tsv"), ("it", "it.tsv")):
+        p = pathlib.Path(d) / f
+        if not p.exists():
+            continue
+        for line in p.read_text().splitlines():
+            c = line.split("\t")
+            if len(c) < 3 or not c[-1].startswith("http"):
+                continue
+            url = c[-1].rstrip("/")
+            m = re.search(r"/programs/[^/]+/([^/]+)", url) if plat == "it" else None
+            h = (m.group(1) if m else url.rsplit("/", 1)[-1]).lower()
+            P.setdefault(f"{plat}:{h}", {"name": h, "targets": [], "bounty": None, "url": url})["targets"].append(c[0].strip())
+    return P
+
+
+def stage_scope(st, items, E, args, notes):
+    if not args.no_update:
+        if (BTD / ".git").is_dir():
+            r = run(["git", "-C", str(BTD), "pull", "--ff-only", "-q"], 180)
+            if r.returncode:
+                notes.append(f"scope: bounty-targets-data pull failed: {r.stderr.strip()[:150]}")
+        else:
+            notes.append("scope: bounty-targets-data clone missing (run tools/program-watch once)")
+    srcs = {"btd": btd_programs()}
+    if args.bbscope_tsv:
+        srcs["bbscope"] = tsv_programs(args.bbscope_tsv)
+    by_key = {v: k for k, v in E.items()}
+    for src, progs in srcs.items():
+        if not progs:
+            notes.append(f"scope[{src}]: no data")
+            continue
+        snap = st["scope"].setdefault(src, {})
+        baseline = not snap
+        for key, p in progs.items():
+            new = sorted({t.strip() for t in p["targets"] if t.strip()})
+            old = snap.get(key)
+            snap[key] = new
+            if baseline:
+                continue
+            slug = by_key.get(key)
+            if old is None:
+                if slug is None and src == "btd":
+                    item(items, 40 + (10 if p["bounty"] else 0), "new-program", "-", f"{key} {p['name']}", f"{len(new)} targets{', bounty' if p['bounty'] else ''} {p['url'] or ''}")
+                continue
+            if slug is None:
+                continue
+            add, rem = sorted(set(new) - set(old)), sorted(set(old) - set(new))
+            if add:
+                sc = 100 + min(len(add), 10) + (8 if any(a.startswith("*.") or "api" in a.lower() for a in add) else 0)
+                item(items, sc, "scope+", slug, f"{len(add)} target(s) added ({src})", "; ".join(add[:8]) + (" ..." if len(add) > 8 else ""))
+            if rem:
+                item(items, 30, "scope-", slug, f"{len(rem)} target(s) removed ({src})", "; ".join(rem[:8]))
+        if baseline:
+            notes.append(f"scope[{src}]: baseline of {len(progs)} programs stored, changes show from the next run")
+        for slug, key in E.items():
+            if key not in progs and (src == "btd"):
+                pass  # private/invite programs are absent from btd; not an error
+
+
+# ---------------------------------------------------------------- intigriti activities
+def stage_intigriti(st, items, E, args, notes):
+    tok = load_env(TOKENS).get("INTIGRITI_TOKEN")
+    if not tok:
+        notes.append("intigriti: STUB, no INTIGRITI_TOKEN in secrets/platform-tokens.env (create a PAT in a normal browser, add the line, mode 600)")
+        return
+    s = st.setdefault("intigriti", {})
+    since = int(s.get("since") or (NOW - dt.timedelta(hours=args.since_hours)).timestamp())
+    base = "https://api.intigriti.com/external/researcher/v1/programs/activities"
+    try:
+        d = http_json(f"{base}?createdSince={since}&limit=100", {"Authorization": f"Bearer {tok}"})
+    except urllib.error.HTTPError as e:
+        notes.append(f"intigriti: activities HTTP {e.code} (endpoint/param unverified, see notes/tools.md)")
+        return
+    except Exception as e:
+        notes.append(f"intigriti: activities failed: {type(e).__name__}")
+        return
+    recs = d.get("records") if isinstance(d, dict) else d
+    recs = recs or []
+    try:
+        ids = {x["id"]: ("it:" + x["handle"].lower(), x.get("name")) for x in json.loads((BTD / "data/intigriti_data.json").read_text())}
+    except Exception:
+        ids = {}
+    by_key = {v: k for k, v in E.items()}
+    newest = since
+    for r in recs:
+        newest = max(newest, int(r.get("createdAt") or 0) + 1)
+        pid = str(r.get("programId") or "")
+        key, name = ids.get(pid, (None, pid[:8]))
+        hit = by_key.get(key)
+        typ = (r.get("type") or {}).get("value", "activity")
+        act = r.get("activity") or {}
+        fs, ts_ = (act.get("fromStatus") or {}).get("value"), (act.get("toStatus") or {}).get("value")
+        extra = f"{fs} -> {ts_}" if fs or ts_ else json.dumps(act)[:200]
+        item(items, 90 if hit else 35, "it-activity", hit or "-", f"{name}: {typ} ({extra})", f"createdAt {dt.datetime.fromtimestamp(int(r.get('createdAt') or 0), dt.timezone.utc):%Y-%m-%d %H:%M}Z")
+    s["since"] = newest
+    notes.append(f"intigriti: {len(recs)} activities since {dt.datetime.fromtimestamp(since, dt.timezone.utc):%Y-%m-%d %H:%M}Z")
+
+
+# ---------------------------------------------------------------- vendor versions
+def vkey(v):
+    return [int(x) if x.isdigit() else x for x in re.split(r"[.\-+_]", str(v).lstrip("vV"))]
+
+
+def bump(old, new):
+    a, b = vkey(old), vkey(new)
+    if a[:1] != b[:1]:
+        return "major"
+    if a[:2] != b[:2]:
+        return "minor"
+    return "patch"
+
+
+def latest(kind, name):
+    """-> (version, date or '') ; raises on failure"""
+    if kind == "github":
+        d = json.loads(run(["gh", "api", f"repos/{name}/releases?per_page=1"], 60).stdout or "[]")
+        if d:
+            return d[0]["tag_name"], d[0].get("published_at", "")
+        d = json.loads(run(["gh", "api", f"repos/{name}/tags?per_page=1"], 60).stdout or "[]")
+        return d[0]["name"], ""
+    if kind == "npm":
+        d = http_json(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}")
+        v = d["dist-tags"]["latest"]
+        return v, d.get("time", {}).get(v, "")
+    if kind == "pypi":
+        d = http_json(f"https://pypi.org/pypi/{name}/json")
+        v = d["info"]["version"]
+        up = d["releases"].get(v) or [{}]
+        return v, up[0].get("upload_time_iso_8601", "")
+    if kind == "apk":
+        if not os.access(APKEEP, os.X_OK):
+            raise RuntimeError("apkeep missing (cargo install apkeep --root ${LEASHED_DATA:-./data}/cargo-root)")
+        r = run([APKEEP, "-d", "apk-pure", "-a", name, "-l"], 90)
+        vs = re.findall(r"\b\d+(?:\.\d+){1,4}[\w.\-]*", r.stdout + r.stderr)
+        if not vs:
+            raise RuntimeError("no versions listed: " + (r.stderr or r.stdout).strip()[:80])
+        return max(vs, key=vkey), ""
+    if kind == "wayback":
+        q = urllib.parse.urlencode({"url": name, "output": "json", "fl": "timestamp,digest", "collapse": "digest", "limit": "-3"})
+        rows = http_json(f"https://web.archive.org/cdx/search/cdx?{q}")
+        if len(rows) < 2:
+            raise RuntimeError("no captures")
+        return rows[-1][1][:12], rows[-1][0]  # content digest as 'version'
+    raise RuntimeError("unknown kind " + kind)
+
+
+def stage_vendor(st, items, E, args, notes):
+    if not WATCH.exists():
+        notes.append(f"vendor: no {WATCH.relative_to(ROOT)} (maps engagement slug -> github/npm/pypi/apk/wayback names)")
+        return
+    cfg = json.loads(WATCH.read_text())
+    V = st.setdefault("versions", {})
+    ok = fail = 0
+    for slug, spec in cfg.items():
+        if slug.startswith("_"):
+            continue
+        if slug not in E:
+            notes.append(f"vendor: watch.json slug {slug} has no engagement")
+            continue
+        for kind, names in spec.items():
+            for name in ([names] if isinstance(names, str) else names):
+                k = f"{slug}|{kind}|{name}"
+                try:
+                    ver, when = latest(kind, name)
+                except Exception as e:
+                    fail += 1
+                    notes.append(f"vendor: {k}: {str(e)[:100]}")
+                    continue
+                ok += 1
+                old = V.get(k, {}).get("v")
+                V[k] = {"v": ver, "when": when, "seen": TODAY}
+                if old is None or old == ver:
+                    continue
+                if kind == "wayback":
+                    item(items, 55, "vendor", slug, f"changelog page changed in Wayback ({name})", f"capture {when}")
+                else:
+                    b = bump(old, ver)
+                    item(items, 60 + {"major": 15, "minor": 10, "patch": 0}[b] + (10 if kind == "apk" else 0), "vendor", slug,
+                         f"{kind} {name}: {old} -> {ver} ({b})", f"published {when[:10]}" if when else "")
+    notes.append(f"vendor: {ok} lookups ok, {fail} failed")
+
+
+# ---------------------------------------------------------------- schema diff glue
+def is_openapi(p):
+    try:
+        t = pathlib.Path(p).read_text(errors="ignore")[:4000]
+    except Exception:
+        return False
+    return bool(re.search(r"^\s*['\"]?(openapi|swagger)['\"]?\s*:", t, re.M))
+
+
+def diff_pair(old, new):
+    """-> (kind, text, added, breaking) ; kind openapi|graphql"""
+    if is_openapi(new):
+        r = run([OASDIFF, "changelog", str(old), str(new)], 120)
+        txt = (r.stdout + r.stderr).strip()
+        added = len(re.findall(r"endpoint-added|api-path-added|new-optional-request-parameter|new-required-request-parameter|added the new|request-property-added|response-property-added", txt, re.I))
+        return "openapi", txt, added
+    if not os.access(GQLINSP, os.X_OK):
+        raise RuntimeError("graphql-inspector missing (npm install --prefix ${LEASHED_DATA:-./data}/npm @graphql-inspector/cli graphql)")
+    r = run([GQLINSP, "diff", str(old), str(new)], 120)
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr).strip()
+    added = len(re.findall(r"was added|added to|\badded\b", txt))
+    return "graphql", txt, added
+
+
+def stage_schema(st, items, E, args, notes):
+    S = st.setdefault("specs", {})
+    store = RAD / "specs"
+    cands = []  # (key, slug, file)
+    for slug in E:
+        for f in sorted(glob.glob(str(ROOT / "engagements" / slug / "work" / "openapi*.*"))):
+            if f.endswith((".yaml", ".yml", ".json")):
+                cands.append((f"{slug}|{os.path.basename(f)}", slug, f))
+    byhost = {}
+    for f in sorted(glob.glob(str(GQLDIR / "*.json"))):
+        byhost.setdefault(re.sub(r"-\d{8}.*$", "", os.path.basename(f)), []).append(f)
+    hosts = {}
+    for h in byhost:
+        hosts[h] = next((sl for sl in E if re.sub(r"^\w+-", "", sl).split("-")[0] in h.lower()), "-")
+    for h, fs in byhost.items():
+        cands.append((f"gql|{h}", hosts[h], fs[-1]))
+    n = 0
+    for key, slug, f in cands:
+        safe = re.sub(r"[^\w.\-]", "_", key)
+        old = store / safe
+        sha = subprocess.run(["sha256sum", f], capture_output=True, text=True).stdout.split()[0]
+        if S.get(key) == sha:
+            continue
+        had = old.exists()
+        try:
+            if had:
+                kind, txt, added = diff_pair(old, f)
+                if txt and "No changes" not in txt:
+                    item(items, 70 + min(added, 20), "schema", slug, f"{kind} schema changed: {key.split('|', 1)[1]} ({added} additions)", txt[:1500])
+                n += 1
+        except Exception as e:
+            notes.append(f"schema: {key}: {str(e)[:120]}")
+            continue
+        if not had:
+            notes.append(f"schema: baseline stored for {key}")
+        store.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, old)
+        S[key] = sha
+    notes.append(f"schema: {len(cands)} specs tracked, {n} diffed")
+
+
+# ---------------------------------------------------------------- digest
+def digest(items, notes, E):
+    L = [f"# Radar {TODAY}", "",
+         "Ranked by new surface on a program we have an engagement for. Score: scope+ 100+, intigriti activity 90, schema 70+, vendor 60-85, changelog 55, new program 40-50, scope- 30. List only, nothing activated.", ""]
+    items = sorted(items, key=lambda x: (-x["score"], x["slug"], x["title"]))
+    if not items:
+        L.append("_No changes._\n")
+    sect = {"Engaged programs": [i for i in items if i["slug"] != "-"], "Programs without engagement": [i for i in items if i["slug"] == "-"]}
+    for name, its in sect.items():
+        if not its:
+            continue
+        L += [f"## {name}", ""]
+        for i in its[:60]:
+            L.append(f"- **{i['score']}** `{i['slug']}` [{i['kind']}] {i['title']} ({i['t']}Z)")
+            if i["detail"]:
+                d = i["detail"].strip().splitlines()
+                L.append("  " + "\n  ".join(x[:200] for x in d[:6]) + ("\n  ..." if len(d) > 6 else ""))
+        if len(its) > 60:
+            L.append(f"- ... {len(its) - 60} more in the state file")
+        L.append("")
+    L += ["## Run notes", ""] + [f"- {n}" for n in notes] + [""]
+    return "\n".join(L)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "diff":
+        if len(sys.argv) != 4:
+            sys.exit("usage: tools/radar diff OLD NEW")
+        kind, txt, added = diff_pair(sys.argv[2], sys.argv[3])
+        print(f"# {kind}: {added} additions\n{txt}")
+        return
+    ap = argparse.ArgumentParser(description="freshness radar (see module doc); `tools/radar diff OLD NEW` for the schema-diff glue only")
+    ap.add_argument("--only", help="comma list of stages: " + ",".join(STAGES))
+    ap.add_argument("--no-update", action="store_true", help="no git pull of bounty-targets-data")
+    ap.add_argument("--dry-run", action="store_true", help="do not write state or notes/radar; print the digest")
+    ap.add_argument("--bbscope-tsv", metavar="DIR", help="program-watch snapshot dir with h1.tsv/it.tsv (e.g. ${LEASHED_DATA:-./data}/programwatch/2026-11-18)")
+    ap.add_argument("--since-hours", type=int, default=72, help="first-run window for Intigriti activities (default 72)")
+    args = ap.parse_args()
+    stages = args.only.split(",") if args.only else list(STAGES)
+    if set(stages) - set(STAGES):
+        sys.exit("unknown stage; choose from " + ",".join(STAGES))
+    RAD.mkdir(parents=True, exist_ok=True)
+    lock = open(RAD / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("another radar run is active")
+    E = engagements()
+    st = load_state()
+    dayf = RAD / f"day-{TODAY}.json"
+    day = json.loads(dayf.read_text()) if dayf.exists() else {"items": [], "notes": []}
+    items, notes = [], []
+    fn = {"scope": stage_scope, "intigriti": stage_intigriti, "vendor": stage_vendor, "schema": stage_schema}
+    for s in stages:
+        try:
+            fn[s](st, items, E, args, notes)
+        except Exception as e:
+            notes.append(f"{s}: crashed {type(e).__name__}: {str(e)[:150]}")
+    allitems = day["items"] + items
+    allnotes = (day["notes"] + [f"--- run {NOW:%H:%M}Z ---"] if day["notes"] else []) + notes
+    md = digest(allitems, allnotes, E)
+    if args.dry_run:
+        print(md)
+        return
+    save_state(st)
+    dayf.write_text(json.dumps({"items": allitems, "notes": allnotes}))
+    OUTDIR.mkdir(parents=True, exist_ok=True)
+    out = OUTDIR / f"{TODAY}.md"
+    out.write_text(md)
+    print(f"{out}: {len(items)} new items this run ({len(allitems)} today); engagements tracked: {len(E)}")
+
+
+if __name__ == "__main__":
+    main()

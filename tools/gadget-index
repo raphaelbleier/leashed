@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Index notes/primitives.md as chain gadgets and pair them per program.
+
+Every primitive line gives some gadgets and needs others. Tag syntax (end of line):
+
+    ... | possible chain {gives: id-leak, token-leak; needs: open-redirect}
+
+Lines without a {gives:...; needs:...} block still work: tags are inferred from keywords
+(the text after the last "needs:" or the last "|" field is the needs side, the rest is the
+gives side). Taxonomy and chain shapes: see the chain-hunting skill.
+
+Usage:
+  tools/gadget-index                    all programs: gadgets, needs, candidate pairs
+  tools/gadget-index --program <slug>   one program (substring match on the slug)
+  tools/gadget-index --pairs            only candidate pairs, ranked, all programs
+  tools/gadget-index --needs <tag>      every gadget anywhere that needs <tag> (cross-program)
+  tools/gadget-index --gives <tag>      every gadget anywhere that gives <tag>
+  tools/gadget-index --suggest          print each untagged line with its inferred tag block
+  tools/gadget-index --tags             list the taxonomy
+  --file <path>                         other primitives file (default notes/primitives.md)
+"""
+import argparse
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# tag -> (one-line meaning, inference regex). Keep in sync with hunt-chains SKILL.md.
+TAXONOMY = {
+    "id-leak": ("internal/foreign object or tenant ID becomes known",
+                r"\bids?\b leak|leaks? .*\bids?\b|internal id|object id|tenant[- ]id|uuid|sequential|predictable|ids are"),
+    "token-leak": ("a usable token/key/secret value reaches the attacker",
+                   r"token (leak|value)|api[_ ]?key|sk-test|secret|installation_key|invitation key|static otp|credentials\b|firstapikey|reads? .*key"),
+    "link-leak": ("a capability URL (export, invite, reset, presigned) leaks",
+                  r"leak of the link|link leak|presigned|invite link|invitation (key|link)|referr?er"),
+    "open-redirect": ("attacker-chosen redirect on a trusted host", r"open redirect"),
+    "html-injection": ("attacker markup rendered on the target origin", r"html injection|markup|content-type|inline disposition|dangling"),
+    "self-xss": ("script runs only in the attacker's own session", r"self-xss"),
+    "csrf-gap": ("state change reachable cross-site / login CSRF", r"csrf"),
+    "cache-key": ("unkeyed input or cacheable private response", r"\bcache"),
+    "xfh-routing": ("Host/X-Forwarded-Host steers routing or link generation", r"x-forwarded-host|\bxfh\b|host header"),
+    "stale-credential": ("credential/session survives removal, revoke or downgrade",
+                         r"survives?|after (member |admin |creator )?(removal|removed|demoted|deactivat)|keeps (posting|admin)|still (works|passes)|no exp|reusable|replayable|refresh still"),
+    "scope-overgrant": ("token/role gets more scope than its grantor should hand out",
+                        r"mints? any|pre-mints?|inherits|more scope|max-privilege|ceiling|any requested scope|non-admin .*grant|role escalation"),
+    "mass-assign": ("server trusts a body field it should derive (user id, role, tenant)",
+                    r"mass[- ]assign|taken from body|body userid|trusted|without instance-prefix"),
+    "enumeration": ("oracle: exists / belongs / matches", r"enumerat|oracle|tells whether|which .* belongs|404 vs"),
+    "padding-oracle": ("CBC/crypto error oracle", r"padding|aes-cbc"),
+    "encrypt-oracle": ("endpoint encrypts/signs attacker-chosen text with the target's key",
+                       r"encryption oracle|encrypts attacker|signs attacker"),
+    "ssrf-blind": ("server fetches an attacker URL (response not shown)", r"ssrf|fetch any url|servers? fetch"),
+    "ssrf-read": ("server fetches an attacker URL and the response is readable", r"last_http_body|stores the receiver's response"),
+    "file-write": ("attacker-controlled file lands in a trusted store/path", r"attach temp file|upload|file write"),
+    "email-trust": ("an email address / mailbox is treated as proof of identity",
+                    r"email-domain|email domain|verified global users|unused email|reset mail|mail to"),
+    "idp-trust": ("SSO/SAML/OIDC accepts an assertion it should not",
+                  r"saml|\bidp\b|oidc|assertion|acs\b|issuer"),
+    "invite-trust": ("invite/join adds a user or role without real consent",
+                     r"auto-join|without acceptance|without consent|no acceptance|adds them to|linked into|auto-viewer|invite"),
+    "webhook-out": ("target sends attacker-chosen outbound requests or posts", r"webhook|outbound"),
+    "export-unauth": ("export/download reachable without the right session",
+                      r"export|download url|pg_dump|without session"),
+    "secret-read": ("low role reads a secret config value (signing key, API key, creds)",
+                    r"viewer .*reads?|reads? .*(key|credential|secret)|api_key|sandbox api key|credential metadata"),
+    "cross-tenant-write": ("write reaches another tenant's object (blocked late or partially)",
+                           r"cross-tenant reaches|another instance|foreign (meeting|channel)|other tenant|another company"),
+    "low-role-write": ("lower role performs a write the UI denies it", r"adds? comments|can set|resets|bulk mark|revokes|reaction added"),
+    "authz-oracle": ("lower role reads data the UI hides (low value alone)",
+                     r"hides|cannot see|can't see|ui hides|non-member|without .*permission|bypassing|no .*check"),
+    "internal-surface": ("internal/admin API documents or hosts exposed to customers", r"internal|graphql documents|admin\*"),
+    "role-escalation": ("any way to raise a role or make an admin grant one", r"make admin assign|role escalation|raise .*role"),
+    "account-link": ("attacker identity gets linked to the victim account", r"account link|linked into|pre-account"),
+    "mfa-weak": ("MFA factor reusable across accounts or skippable", r"totp|mfa|otp"),
+    "persistence": ("access that outlives the session the victim can see", r"6-month|persistence|long-lived"),
+    "oauth-redirect": ("lax redirect_uri / response_mode / state handling in an OAuth or SSO flow",
+                       r"redirect_uri|response_mode|lax redirect|oauth state"),
+    "postmessage": ("postMessage listener/sender without a strict origin check", r"postmessage"),
+    "cors-cred": ("credentialed CORS read from an attacker-influenced origin", r"\bcors\b|access-control-allow"),
+    "subdomain-takeover": ("dangling in-scope subdomain (proof per policy only)", r"dangling|takeover of .*subdomain|subdomain takeover"),
+    "app-trust": ("installed app / integration acts with more rights or longer than its installer",
+                  r"marketplace|app install|oauth app|connector|integration token|installation"),
+    "secret-public": ("live secret in public repo, CI log, docs or client bundle (report, don't use)",
+                      r"github repo|ci log|in the docs|public repo|hardcoded"),
+}
+
+# rough value of closing a need, used only to rank pairs
+WEIGHT = {"token-leak": 5, "stale-credential": 4, "idp-trust": 5, "account-link": 5, "role-escalation": 4,
+          "open-redirect": 3, "csrf-gap": 3, "cache-key": 3, "link-leak": 4, "id-leak": 2, "secret-read": 4,
+          "xfh-routing": 3, "email-trust": 4, "invite-trust": 3, "ssrf-blind": 3, "scope-overgrant": 4,
+          "html-injection": 3, "mass-assign": 3, "cross-tenant-write": 3, "export-unauth": 3}
+
+BLOCK = re.compile(r"\{\s*gives:\s*([^;}]*);\s*needs:\s*([^}]*)\}")
+SLUG = re.compile(r"\b(?:h1|bc|ywh|intigriti|indep|itg)-[A-Za-z0-9_.-]+")
+
+
+def engagements():
+    d = os.path.join(ROOT, "engagements")
+    try:
+        return sorted(n for n in os.listdir(d) if os.path.isdir(os.path.join(d, n)) and not n.startswith("."))
+    except OSError:
+        return []
+
+
+def slug_of(text, known):
+    m = SLUG.search(text)
+    if m:
+        return m.group(0).rstrip(".")
+    low = text.lower()
+    for k in known:  # "example_bbp (staging)" -> h1-example_bbp
+        base = k.split("-", 1)[1] if "-" in k else k
+        if re.search(r"\b" + re.escape(base.lower()) + r"\b", low):
+            return k
+    return "unknown"
+
+
+def split_tags(s):
+    return [t.strip() for t in re.split(r"[,\s]+", s) if t.strip()]
+
+
+def infer(text):
+    low = text.lower()
+    return [t for t, (_, rx) in TAXONOMY.items() if re.search(rx, low)]
+
+
+def parse(path):
+    known = engagements()
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.rstrip("\n")
+            if "|" not in line or line.startswith(("#", "One line each")):
+                continue
+            fields = [x.strip() for x in line.lstrip("- ").split("|")]
+            m = BLOCK.search(line)
+            body = BLOCK.sub("", line)
+            if m:
+                gives, needs, tagged = split_tags(m.group(1)), split_tags(m.group(2)), True
+            else:
+                i = body.lower().rfind("needs:")
+                if i >= 0:
+                    gpart, npart = body[:i], body[i:]
+                else:
+                    gpart, npart = "|".join(body.split("|")[:-1]), body.split("|")[-1]
+                gives, needs, tagged = infer(gpart), infer(npart), False
+            head = fields[1] if re.match(r"\d{4}-\d\d-\d\d", fields[0]) and len(fields) > 1 else fields[0]
+            prog = slug_of(head, known)
+            if prog == "unknown":
+                prog = slug_of(line, known)
+            endpoint = fields[2] if prog in fields[1:2] and len(fields) > 2 else (fields[1] if len(fields) > 1 else "")
+            out.append({"n": n, "program": prog, "endpoint": endpoint[:90], "gives": gives, "needs": needs,
+                        "tagged": tagged, "line": line, "body": body.strip()})
+    return out
+
+
+def pairs(items):
+    res = []
+    for a in items:
+        for b in items:
+            if a is b or a["program"] != b["program"]:
+                continue
+            hit = sorted(set(a["gives"]) & set(b["needs"]))
+            if hit:
+                score = sum(WEIGHT.get(t, 1) for t in hit)
+                res.append((score, a, b, hit))
+    res.sort(key=lambda r: (-r[0], r[1]["program"], r[1]["n"], r[2]["n"]))
+    return res
+
+
+def show_item(g):
+    mark = "" if g["tagged"] else " (inferred)"
+    print(f"  L{g['n']:<3} {g['endpoint']}")
+    print(f"       gives: {', '.join(g['gives']) or '-'}   needs: {', '.join(g['needs']) or '-'}{mark}")
+
+
+def show_pairs(ps, limit=None):
+    for score, a, b, hit in ps[:limit]:
+        print(f"  [{score}] {a['program']}: L{a['n']} gives {'+'.join(hit)} -> L{b['n']} needs it")
+        print(f"        A: {a['endpoint']}")
+        print(f"        B: {b['endpoint']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--file", default=os.path.join(ROOT, "notes", "primitives.md"))
+    ap.add_argument("--program")
+    ap.add_argument("--pairs", action="store_true")
+    ap.add_argument("--needs")
+    ap.add_argument("--gives")
+    ap.add_argument("--suggest", action="store_true")
+    ap.add_argument("--tags", action="store_true")
+    ap.add_argument("--limit", type=int)
+    a = ap.parse_args()
+
+    if a.tags:
+        for t, (meaning, _) in TAXONOMY.items():
+            print(f"{t:20} {meaning}")
+        return
+    items = parse(a.file)
+    unknown = sorted(set(t for g in items if g["tagged"] for t in g["gives"] + g["needs"]) - set(TAXONOMY))
+    if unknown:
+        print(f"note: tags not in taxonomy: {', '.join(unknown)}", file=sys.stderr)
+
+    if a.suggest:
+        for g in items:
+            if not g["tagged"]:
+                print(f"L{g['n']}: {g['body']} {{gives: {', '.join(g['gives'])}; needs: {', '.join(g['needs'])}}}")
+        return
+    if a.needs or a.gives:
+        tag, side = (a.needs, "needs") if a.needs else (a.gives, "gives")
+        for g in items:
+            if tag in g[side]:
+                print(f"{g['program']}:")
+                show_item(g)
+        return
+    if a.program:
+        items = [g for g in items if a.program.lower() in g["program"].lower()]
+        if not items:
+            print(f"no primitives for program matching '{a.program}'")
+            return
+    ps = pairs(items)
+    if a.pairs:
+        show_pairs(ps, a.limit)
+        return
+
+    progs = sorted(set(g["program"] for g in items))
+    for p in progs:
+        gs = [g for g in items if g["program"] == p]
+        print(f"== {p} ({len(gs)} primitives)")
+        for g in gs:
+            show_item(g)
+        open_needs = sorted(set(t for g in gs for t in g["needs"]) - set(t for g in gs for t in g["gives"]))
+        if open_needs:
+            print(f"  open needs (no provider yet in this program): {', '.join(open_needs)}")
+        pp = [x for x in ps if x[1]["program"] == p]
+        if pp:
+            print("  candidate pairs:")
+            show_pairs(pp, a.limit)
+        print()
+    if not a.program:
+        print(f"{len(items)} primitives, {len(progs)} programs, {len(ps)} candidate pairs "
+              f"({sum(1 for g in items if not g['tagged'])} untagged lines, tags inferred)")
+
+
+if __name__ == "__main__":
+    main()

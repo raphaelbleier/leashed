@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""dupcheck: duplicate lookup + dup-pressure metric before a write-up (and before choosing a program).
+
+    tools/dupcheck <program> ["keyword words"] [--cwe 639,862] [--days 90] [--pressure-only]
+
+<program> is an engagement slug (h1-example, ywh-example, bc-example) or PLATFORM:HANDLE
+(h1:example, ywh:example, bc:example, it:example). Keywords are matched (all words, case-insensitive)
+against titles/summaries; --cwe filters H1 items by CWE number when H1 gives a CWE name.
+
+Sources (platform/public APIs only, never a target host; low rate, cached 6 h under
+${LEASHED_DATA:-./data}/dupcheck/):
+  H1   GET /v1/hackers/hacktivity?queryString=team_handle:<h> (Basic auth from secrets/platform-tokens.env).
+       Lists disclosed AND undisclosed items with submitted_at, so reports per 90 days = dup pressure.
+  YWH  GET api.yeswehack.com/programs/<slug> -> stats (reports last 24h / 7d / month, total) and
+       report_submission_cost. YWH has no public hacktivity endpoint (404), so no keyword lookup there.
+  BC   GET bugcrowd.com/engagements/<code>/crowdstream.json (public): accepted/disclosed items with title,
+       target, priority, created_at. Pressure = items per 90 days.
+  GHSA tools/advisory-feed --no-update (local advisory-database clone) for packages matching the vendor name.
+  Writeups  pentester.land/writeups.json (6k+ public writeups, cached) filtered by program/title.
+  Intigriti: no public feed -> UNKNOWN.
+
+Pressure label (reports per day, platform-wide over the last 90 days unless noted):
+  COLD < 0.1/day, WARM < 0.5, HOT >= 0.5. HOT = skip obvious surfaces (checkout, discount, plain IDOR).
+Also importable: pressure(plat, handle) -> dict (gate-score uses it).
+Exit status 0 always; hits are listed, you decide.
+"""
+import argparse, base64, datetime as dt, hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.parse, urllib.request
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CACHE = pathlib.Path(os.environ.get("LEASHED_DUPCHECK_CACHE", (LEASHED_DATA + "/dupcheck")))
+TOKENS = ROOT / "secrets/platform-tokens.env"
+TTL = 6 * 3600
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) bb-dupcheck", "Accept": "application/json"}
+NOW = dt.datetime.now(dt.timezone.utc)
+PREFIX = {"h1": "h1", "ywh": "ywh", "bc": "bc", "intigriti": "it", "it": "it"}
+
+
+def load_env(path):
+    env = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip("'\"")
+    return env
+
+
+def get_json(url, auth=None, ttl=TTL, retries=3):
+    """GET url as JSON, cached on disk. Returns None on failure."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    f = CACHE / (hashlib.sha1(url.encode()).hexdigest() + ".json")
+    if f.exists() and time.time() - f.stat().st_mtime < ttl:
+        return json.loads(f.read_text())
+    headers = dict(UA)
+    if auth:
+        headers["Authorization"] = "Basic " + auth
+    for i in range(retries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                d = json.load(r)
+            f.write_text(json.dumps(d))
+            time.sleep(0.4)
+            return d
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                time.sleep(5 * (i + 1))
+                continue
+            return None
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+def h1_auth():
+    env = load_env(TOKENS)
+    if "H1_API_USER" not in env:
+        return None
+    return base64.b64encode(f"{env['H1_API_USER']}:{env['H1_API_TOKEN']}".encode()).decode()
+
+
+def parse_ts(s):
+    try:
+        t = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def label(per_day):
+    return "COLD" if per_day < 0.1 else "WARM" if per_day < 0.5 else "HOT"
+
+
+# ---------------------------------------------------------------- platforms
+def h1_items(handle, pages=8):
+    auth = h1_auth()
+    if not auth:
+        return None
+    out, url = [], "https://api.hackerone.com/v1/hackers/hacktivity?page%5Bsize%5D=100&queryString=" + urllib.parse.quote("team_handle:" + handle)
+    for _ in range(pages):
+        d = get_json(url, auth)
+        if d is None:
+            return out or None
+        for it in d.get("data", []):
+            a = it["attributes"]
+            out.append({"id": it["id"], "title": a.get("title") or "", "url": a.get("url") or f"https://hackerone.com/reports/{it['id']}",
+                        "submitted": parse_ts(a.get("submitted_at")), "disclosed": bool(a.get("disclosed")),
+                        "cwe": a.get("cwe") or "", "sev": a.get("severity_rating") or "", "bounty": a.get("total_awarded_amount"),
+                        "summary": (((it.get("relationships") or {}).get("report_generated_content") or {}).get("data") or {}).get("attributes", {}).get("hacktivity_summary") or ""})
+        url = (d.get("links") or {}).get("next")
+        if not url:
+            break
+        if out and out[-1]["submitted"] and (NOW - out[-1]["submitted"]).days > 400:
+            break
+    return out
+
+
+def bc_items(code, pages=6):
+    out = []
+    for p in range(1, pages + 1):
+        d = get_json(f"https://bugcrowd.com/engagements/{code}/crowdstream.json?page={p}")
+        if not d or not d.get("results"):
+            break
+        for r in d["results"]:
+            out.append({"id": r.get("id"), "title": r.get("title") or "", "target": r.get("target") or "",
+                        "url": ("https://bugcrowd.com" + r["disclosure_report_url"]) if r.get("disclosure_report_url") else "",
+                        "submitted": parse_ts(r.get("created_at")), "disclosed": bool(r.get("disclosed")),
+                        "sev": f"P{r['priority']}" if r.get("priority") else "", "bounty": r.get("amount"), "cwe": "", "summary": ""})
+    return out or None
+
+
+def ywh_program(slug):
+    """Program detail; slug may be a prefix or the short name (engagement slugs are cut short)."""
+    d = get_json(f"https://api.yeswehack.com/programs/{urllib.parse.quote(slug)}")
+    if d:
+        return d
+    cands = []
+    for pg in range(1, 6):
+        lst = get_json(f"https://api.yeswehack.com/programs?page={pg}", ttl=86400)
+        if not lst:
+            break
+        cands += [x["slug"] for x in lst.get("items", [])]
+        if pg >= (lst.get("pagination") or {}).get("nb_pages", 1):
+            break
+    hit = [c for c in cands if c.startswith(slug)] or [c for c in cands if slug in c.split("-")]
+    return get_json(f"https://api.yeswehack.com/programs/{hit[0]}") if hit else None
+
+
+def pressure(plat, handle):
+    """-> {per_day, n90, source, label, note} ; per_day None when unknown."""
+    if plat == "h1":
+        its = h1_items(handle)
+        if its is None:
+            return {"per_day": None, "source": "h1 hacktivity", "note": "no data (token/API)"}
+        n = sum(1 for i in its if i["submitted"] and (NOW - i["submitted"]).days <= 90)
+        pd = n / 90
+        return {"per_day": pd, "n90": n, "label": label(pd), "source": "h1 hacktivity",
+                "note": f"{n} of {len(its)} listed reports submitted in 90 d"
+                        + (" (API caps the list at 50 items: lower bound)" if len(its) >= 50 else "")}
+    if plat == "ywh":
+        p = ywh_program(handle)
+        if not p:
+            return {"per_day": None, "source": "ywh program", "note": "no data"}
+        s = p.get("stats") or {}
+        d7, tot = s.get("total_reports_last7_days"), s.get("total_reports")
+        if d7 is None:
+            return {"per_day": None, "source": "ywh program", "note": "no stats"}
+        pd = d7 / 7
+        return {"per_day": pd, "n90": None, "label": label(pd), "source": "ywh program stats",
+                "note": f"{d7} reports last 7 d, {s.get('total_reports_current_month')} this month, {tot} total; cost {p.get('report_submission_cost')} credits",
+                "cost": p.get("report_submission_cost"), "disabled": p.get("disabled"), "bounty": p.get("bounty")}
+    if plat == "bc":
+        its = bc_items(handle)
+        if its is None:
+            return {"per_day": None, "source": "bc crowdstream", "note": "no data (code differs or private)"}
+        n = sum(1 for i in its if i["submitted"] and (NOW - i["submitted"]).days <= 90)
+        oldest = min((i["submitted"] for i in its if i["submitted"]), default=None)
+        span = min(90, max(1, (NOW - oldest).days)) if oldest else 90
+        pd = n / span
+        return {"per_day": pd, "n90": n, "label": label(pd), "source": "bc crowdstream",
+                "note": f"{n} accepted/disclosed items in {span} d (only accepted ones are public: lower bound)"}
+    return {"per_day": None, "source": plat, "note": "no public feed"}
+
+
+# ---------------------------------------------------------------- lookups
+def words_match(text, words):
+    t = text.lower()
+    return all(w in t for w in words)
+
+
+def resolve(prog):
+    if ":" in prog:
+        p, h = prog.split(":", 1)
+        return PREFIX.get(p, p), h
+    m = re.match(r"(h1|ywh|bc|intigriti|hp|indep)-(.+)", prog)
+    if not m:
+        sys.exit(f"cannot derive platform from '{prog}': use PLATFORM:HANDLE")
+    return PREFIX.get(m.group(1), m.group(1)), m.group(2)
+
+
+def advisories(vendor_tokens, words):
+    tool = ROOT / "tools/advisory-feed"
+    hits = {}
+    for tok in vendor_tokens:
+        p = subprocess.run([str(tool), "--no-update", "--since", "2020-01-01", "--cwe", "any", "--package", tok, "--json"],
+                           capture_output=True, text=True, timeout=300)
+        if p.returncode:
+            return None
+        for a in json.loads(p.stdout or "[]"):
+            blob = a["summary"] + " " + " ".join(a["packages"])
+            if not words or words_match(blob, words):
+                hits[a["id"]] = a
+    return sorted(hits.values(), key=lambda a: a["published"], reverse=True)
+
+
+def writeups(vendor_tokens, words):
+    d = get_json("https://pentester.land/writeups.json", ttl=7 * 86400)
+    if not d:
+        return None
+    out = []
+    for w in d["data"]:
+        title = w["Links"][0]["Title"] if w.get("Links") else ""
+        prog = " ".join(w.get("Programs") or []).lower()
+        if any(t in prog or t in title.lower() for t in vendor_tokens) and (not words or words_match(title + " " + " ".join(w.get("Bugs") or []), words)):
+            out.append((w.get("PublicationDate") or "", title, w["Links"][0]["Link"] if w.get("Links") else "", ",".join(w.get("Bugs") or [])))
+    return sorted(out, reverse=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
+    ap.add_argument("program", help="engagement slug or PLATFORM:HANDLE")
+    ap.add_argument("keywords", nargs="?", default="", help="space separated words, all must match")
+    ap.add_argument("--cwe", help="comma list of CWE numbers (H1 only)")
+    ap.add_argument("--days", type=int, default=0, help="only items newer than N days (default all fetched)")
+    ap.add_argument("--pressure-only", action="store_true")
+    ap.add_argument("--vendor", help="vendor token(s) for GHSA/writeups, comma list (default: handle)")
+    ap.add_argument("--limit", type=int, default=15, help="max rows per section")
+    a = ap.parse_args()
+    plat, handle = resolve(a.program)
+    words = [w.lower() for w in a.keywords.split()]
+    vendor = [v.strip().lower() for v in (a.vendor or re.sub(r"(_bbp|_inc|_public|-public|-bbp)$", "", handle).replace("_", "-")).split(",")]
+    cwes = [c.strip() for c in (a.cwe or "").split(",") if c.strip()]
+    print(f"# dupcheck {plat}:{handle}  keywords={a.keywords!r} cwe={a.cwe or '-'}")
+
+    pr = pressure(plat, handle)
+    pd = pr.get("per_day")
+    print(f"\n## dup pressure: {pr.get('label', 'UNKNOWN')}" + (f" ({pd:.2f} reports/day)" if pd is not None else ""))
+    print(f"- source: {pr['source']}; {pr['note']}")
+    if pr.get("label") == "HOT":
+        print("- HOT: skip obvious surfaces (checkout/discount/plain IDOR); expect same-day duplicates.")
+    if a.pressure_only:
+        return
+
+    its = None
+    if plat == "h1":
+        its = h1_items(handle)
+    elif plat == "bc":
+        its = bc_items(handle)
+    print("\n## program items")
+    if its is None:
+        print("- no item feed for this platform/handle" + (" (YWH has no public hacktivity endpoint)" if plat == "ywh" else ""))
+    else:
+        rows = []
+        for i in its:
+            if a.days and (not i["submitted"] or (NOW - i["submitted"]).days > a.days):
+                continue
+            if cwes and not any(f"CWE-{c}" in i["cwe"] or c in i["cwe"] for c in cwes):
+                continue
+            if words and not words_match(i["title"] + " " + i["summary"] + " " + i.get("target", ""), words):
+                continue
+            rows.append(i)
+        print(f"- {len(its)} items fetched, {len(rows)} match")
+        for i in rows[:a.limit]:
+            d = i["submitted"].strftime("%Y-%m-%d") if i["submitted"] else "?"
+            print(f"- {d} {'disclosed' if i['disclosed'] else 'undisclosed'} {i['sev'] or '-'} {i['title'][:90] or '(title hidden)'} {i['url']}")
+
+    adv = advisories(vendor, words)
+    print("\n## GHSA (advisory-database, local clone)")
+    if adv is None:
+        print("- advisory-feed failed (clone missing?)")
+    else:
+        print(f"- {len(adv)} advisories for package ~ {','.join(vendor)}")
+        for x in adv[:a.limit]:
+            print(f"- {x['published'][:10]} {x['id']} {x['severity']} {','.join(x['packages'])[:40]} {x['summary'][:80]}")
+
+    ws = writeups(vendor, words)
+    print("\n## writeups (pentester.land index)")
+    if ws is None:
+        print("- index unavailable")
+    else:
+        print(f"- {len(ws)} writeups for {','.join(vendor)}")
+        for w in ws[:a.limit]:
+            print(f"- {w[0]} {w[1][:80]} [{w[3][:40]}] {w[2]}")
+    print("\nNote: nothing here finds a same-day duplicate of an undisclosed report; only pressure tells you the odds.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""gql-recover <url> --wordlist FILE: blind GraphQL schema recovery (clairvoyance 2.5.5) in bb-toolbox.
+
+For targets with introspection off AND a program that allows it. Input is a target-specific
+wordlist you built from its own JS bundles, source maps, APK and OpenAPI (jswatch, apk-endpoints);
+there is no default list and the run is refused without --wordlist (or with > 5000 words, unless
+--force-large). Traffic: docker exec bb-toolbox -> clairvoyance --proxy (forced to the container's
+HTTPS_PROXY = Caido 127.0.0.1:8080) -> enforcer -> VPN, so scope, identity headers and the bucket
+apply; the engagement must be active. Upstream ignores proxy env vars, so tools/gql-recover-run.py
+forces the proxy and adds a hard throttle: one request in flight, >= --delay seconds apart (floor 1.0),
+retries included. Concurrency stays at upstream's semaphore because upstream deadlocks on 5xx with -c 1.
+
+The wheelhouse (tools-ext/clairvoyance/wheels, hash-pinned requirements.txt) is copied into the
+running container (docker cp) and installed there with --require-hashes --no-index; nothing is
+fetched from the internet. the toolbox Dockerfile should carry the same install for the next rebuild.
+Output: JSON introspection schema, default ${LEASHED_DATA:-./data}/gql/<host>-<ts>.json.
+"""
+import argparse, datetime, os, shutil, subprocess, sys, tempfile
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+from urllib.parse import urlsplit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+EXT = (LEASHED_DATA + "/tools-ext/clairvoyance")
+OUT = (LEASHED_DATA + "/gql")
+C = "bb-toolbox"
+CDIR = "/home/pentester/gqlrecover"
+
+
+def die(msg):
+    print(f"gql-recover: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def dx(*args, check=True):
+    r = subprocess.run(["docker", "exec", C, *args], capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"in container: {' '.join(args[:3])}...: {(r.stderr or r.stdout).strip()[-400:]}")
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Blind GraphQL schema recovery via clairvoyance in bb-toolbox (low rate).",
+                                 epilog="Example: tools/gql-recover https://api.example.com/graphql -w work/gql-words.txt -H 'X-Foo: bar'")
+    ap.add_argument("url", help="GraphQL endpoint (must be in the active engagement's scope)")
+    ap.add_argument("-w", "--wordlist", help="target-specific wordlist, one name per line (REQUIRED)")
+    ap.add_argument("-H", "--header", action="append", default=[], help="extra header, repeatable (visible in ps while running)")
+    ap.add_argument("-d", "--document", default="query { FUZZ }", help="start document (default 'query { FUZZ }')")
+    ap.add_argument("--delay", type=float, default=1.0, help="seconds between requests, floor 1.0 (default 1.0)")
+    ap.add_argument("-o", "--output", help=f"schema JSON path (default {OUT}/<host>-<ts>.json)")
+    ap.add_argument("--force-large", action="store_true", help="allow a wordlist of more than 5000 words")
+    ap.add_argument("-v", "--verbose", action="count", default=0)
+    a = ap.parse_args()
+
+    if not a.wordlist:
+        die("--wordlist is required: build a target-specific list (JS/source maps/APK/OpenAPI); no default list on purpose")
+    if not os.path.isfile(a.wordlist):
+        die(f"wordlist not found: {a.wordlist}")
+    words = [w for w in (l.strip() for l in open(a.wordlist, errors="replace")) if w]
+    if not words:
+        die("wordlist is empty")
+    if len(words) > 5000 and not a.force_large:
+        die(f"wordlist has {len(words)} words (> 5000); trim it to the target or pass --force-large")
+    u = urlsplit(a.url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        die("url must be http(s)://host/...")
+    if not os.path.isfile(f"{EXT}/requirements.txt"):
+        die(f"{EXT}/requirements.txt missing")
+    if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", C], capture_output=True, text=True).stdout.strip() != "true":
+        die(f"{C} is not running")
+    delay = max(a.delay, 1.0)
+
+    # install into the running container (idempotent, offline, hash-checked)
+    if dx("test", "-d", f"{CDIR}/site/clairvoyance", check=False).returncode:
+        dx("mkdir", "-p", CDIR)
+        for src in (f"{EXT}/wheels", f"{EXT}/requirements.txt"):
+            subprocess.run(["docker", "cp", src, f"{C}:{CDIR}/"], check=True)
+        dx("python3", "-m", "pip", "install", "--no-index", "--no-deps", "--require-hashes", "--find-links", f"{CDIR}/wheels",
+           "--target", f"{CDIR}/site", "-r", f"{CDIR}/requirements.txt")
+        print("clairvoyance 2.5.5 installed into the container")
+    subprocess.run(["docker", "cp", f"{ROOT}/tools/gql-recover-run.py", f"{C}:{CDIR}/run.py"], check=True)
+    dx("mkdir", "-p", f"{CDIR}/in", f"{CDIR}/out")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    subprocess.run(["docker", "cp", a.wordlist, f"{C}:{CDIR}/in/{stamp}.txt"], check=True)
+
+    cmd = ["python3", f"{CDIR}/run.py", f"{CDIR}/site", str(delay),
+           "-w", f"{CDIR}/in/{stamp}.txt", "-o", f"{CDIR}/out/{stamp}.json", "-d", a.document,
+           "-m", "2", "-b", "2"] + ["-v"] * a.verbose
+    for h in a.header:
+        cmd += ["-H", h]
+    cmd.append(a.url)
+    print(f"{len(words)} words, one request per {delay:g}s; Ctrl-C stops")
+    rc = subprocess.run(["docker", "exec", C, *cmd]).returncode
+
+    os.makedirs(OUT, exist_ok=True)
+    dest = a.output or f"{OUT}/{u.hostname}-{stamp}.json"
+    if dx("test", "-s", f"{CDIR}/out/{stamp}.json", check=False).returncode == 0:
+        subprocess.run(["docker", "cp", f"{C}:{CDIR}/out/{stamp}.json", dest], check=True)
+        print(f"schema: {dest}")
+    else:
+        print("no schema written (endpoint not GraphQL, nothing suggested, or run aborted)", file=sys.stderr)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

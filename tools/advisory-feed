@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Authz-advisory feed from github/advisory-database (OSV JSON) for n-day / variant hunting.
+
+Keeps a shallow, sparse clone of github/advisory-database (advisories/github-reviewed only) under
+${LEASHED_DATA:-./data}/src/advisory-database, updates it with `git fetch --depth 1` + reset to
+origin/main, parses every OSV file and writes a markdown table (GHSA id, published, severity,
+ecosystem/package, affected/fixed versions, CWE, summary, fix commit/PR URLs from references).
+
+Filters: --cwe (default 284,285,639,862,863; "any" disables), --ecosystem (repeatable), --repo owner/repo
+(matches reference URLs, package name, database_specific.source_code_location), --package, --since
+YYYY-MM-DD on --field published|modified (default published), --severity low|moderate|high|critical
+(comma list; "high+" = high and above).
+
+State: without --since a run reports only advisories newer than the last run (state file
+${LEASHED_DATA:-./data}/src/advisory-feed.state.json, one timestamp per --field); --since overrides
+and leaves the state alone unless --save-state. --reset-state forgets it. First run without state
+reports the last 30 days.
+
+--repo-advisories owner/repo (repeatable) also queries `gh api repos/<o>/<r>/security-advisories?state=published`
+because a share of repo advisories never reach the database. Rows are marked "(repo)".
+
+Traffic: git and gh talk only to github.com (not target traffic). --no-update skips the fetch. With
+--no-update and a missing clone the tool exits; nothing else touches the network.
+"""
+import argparse, datetime as dt, json, os, pathlib, re, subprocess, sys
+LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = pathlib.Path(os.environ.get("LEASHED_ADVISORY_DIR", (LEASHED_DATA + "/src/advisory-database")))
+STATE = pathlib.Path(os.environ.get("LEASHED_ADVISORY_STATE", (LEASHED_DATA + "/src/advisory-feed.state.json")))
+REPO_URL = "https://github.com/github/advisory-database.git"
+SPARSE = "advisories/github-reviewed"
+SEV_ORDER = ["low", "moderate", "high", "critical"]
+DEFAULT_CWE = "284,285,639,862,863"
+FIX_URL = re.compile(r"github\.com/[^/]+/[^/]+/(commit|pull)/|/-/(commit|merge_requests)/|/commits?/[0-9a-f]{7,}", re.I)
+
+
+def git(*a, cwd=None):
+    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def update():
+    if not (SRC / ".git").is_dir():
+        if SRC.exists() and any(SRC.iterdir()):
+            sys.exit(f"{SRC} exists and is not a git clone")
+        SRC.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "--depth", "1", "--filter=blob:none", "--sparse", "--no-tags", REPO_URL, str(SRC))
+        git("sparse-checkout", "set", SPARSE, cwd=SRC)
+        return
+    git("fetch", "--depth", "1", "--no-tags", "origin", "main", cwd=SRC)
+    git("reset", "--hard", "origin/main", cwd=SRC)
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def versions(adv):
+    """Return (affected_str, fixed_str) over all affected entries."""
+    aff, fix = [], []
+    for a in adv.get("affected", []):
+        for r in a.get("ranges", []):
+            intro = None
+            for ev in r.get("events", []):
+                if "introduced" in ev:
+                    intro = ev["introduced"]
+                elif "fixed" in ev:
+                    aff.append(f">={intro}, <{ev['fixed']}" if intro not in (None, "0") else f"<{ev['fixed']}")
+                    fix.append(ev["fixed"]); intro = None
+                elif "last_affected" in ev:
+                    aff.append(f">={intro}, <={ev['last_affected']}" if intro not in (None, "0") else f"<={ev['last_affected']}")
+                    intro = None
+            if intro is not None:
+                aff.append(f">={intro}" if intro != "0" else "all")
+    uniq = lambda l: list(dict.fromkeys(l))
+    return "; ".join(uniq(aff)) or "?", "; ".join(uniq(fix)) or "-"
+
+
+def normalize(adv):
+    ds = adv.get("database_specific") or {}
+    pk = [(a.get("package") or {}) for a in adv.get("affected", [])]
+    refs = [r.get("url", "") for r in adv.get("references", [])]
+    aff, fix = versions(adv)
+    return {
+        "id": adv["id"], "cve": [x for x in adv.get("aliases", []) if x.startswith("CVE-")],
+        "published": adv.get("published", ""), "modified": adv.get("modified", ""),
+        "severity": (ds.get("severity") or "?").lower(),
+        "packages": sorted({f"{p.get('ecosystem', '?')}/{p.get('name', '?')}" for p in pk}),
+        "ecosystems": sorted({(p.get("ecosystem") or "").lower() for p in pk}),
+        "names": sorted({(p.get("name") or "").lower() for p in pk}),
+        "affected": aff, "fixed": fix, "cwes": ds.get("cwe_ids", []),
+        "summary": (adv.get("summary") or "").strip(),
+        "fix_urls": [u for u in dict.fromkeys(refs) if FIX_URL.search(u)],
+        "refs": refs, "source_code": ds.get("source_code_location") or "",
+        "withdrawn": bool(adv.get("withdrawn")), "source": "db",
+    }
+
+
+def from_repo_advisory(a, repo):
+    vulns = a.get("vulnerabilities") or []
+    pk = [v.get("package") or {} for v in vulns]
+    fixed = "; ".join(dict.fromkeys(v.get("patched_versions") or "-" for v in vulns)) or "-"
+    aff = "; ".join(dict.fromkeys(v.get("vulnerable_version_range") or "?" for v in vulns)) or "?"
+    cwes = [c["cwe_id"] if isinstance(c, dict) else c for c in a.get("cwes") or []]
+    refs = [a.get("html_url", "")]
+    return {
+        "id": a["ghsa_id"], "cve": [a["cve_id"]] if a.get("cve_id") else [],
+        "published": a.get("published_at") or "", "modified": a.get("updated_at") or "",
+        "severity": (a.get("severity") or "?").lower(),
+        "packages": sorted({f"{p.get('ecosystem', '?')}/{p.get('name', '?')}" for p in pk}) or [f"repo/{repo}"],
+        "ecosystems": sorted({(p.get("ecosystem") or "").lower() for p in pk}),
+        "names": sorted({(p.get("name") or "").lower() for p in pk}),
+        "affected": aff, "fixed": fixed, "cwes": cwes, "summary": (a.get("summary") or "").strip(),
+        "fix_urls": [], "refs": refs, "source_code": f"https://github.com/{repo}", "withdrawn": bool(a.get("withdrawn_at")),
+        "source": "repo",
+    }
+
+
+def load_db():
+    base = SRC / SPARSE
+    if not base.is_dir():
+        sys.exit(f"{base} missing: run without --no-update")
+    for p in base.rglob("GHSA-*.json"):
+        try:
+            yield normalize(json.loads(p.read_text()))
+        except (ValueError, KeyError) as e:
+            print(f"skip {p.name}: {e}", file=sys.stderr)
+
+
+def gh_repo_advisories(repo):
+    out = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/security-advisories?state=published&per_page=100"],
+                         capture_output=True, text=True)
+    if out.returncode:
+        print(f"gh api {repo}: {out.stderr.strip()[:200]}", file=sys.stderr)
+        return []
+    txt = out.stdout.strip()
+    # --paginate concatenates JSON arrays: "][" between pages
+    data = json.loads("[" + txt.replace("][", "],[") + "]")
+    return [from_repo_advisory(a, repo) for page in data for a in page]
+
+
+def sev_filter(spec):
+    if not spec:
+        return None
+    ok = set()
+    for part in spec.lower().split(","):
+        part = part.strip()
+        if part.endswith("+") and part[:-1] in SEV_ORDER:
+            ok.update(SEV_ORDER[SEV_ORDER.index(part[:-1]):])
+        elif part in SEV_ORDER:
+            ok.add(part)
+        else:
+            sys.exit(f"bad --severity {part!r}")
+    return ok
+
+
+def match(a, args, cwes, sevs, since):
+    if a["withdrawn"]:
+        return False
+    if cwes and not (set(a["cwes"]) & cwes):
+        return False
+    if args.ecosystem and not (set(a["ecosystems"]) & {e.lower() for e in args.ecosystem}):
+        return False
+    if args.package and not any(args.package.lower() in n for n in a["names"]):
+        return False
+    if sevs and a["severity"] not in sevs:
+        return False
+    if args.repo:
+        needles = [r.lower() for r in args.repo]
+        hay = " ".join(a["refs"] + a["names"] + [a["source_code"]]).lower()
+        if not any(n in hay for n in needles):
+            return False
+    t = parse_ts(a[args.field])
+    return not (since and (t is None or t < since))
+
+
+def cell(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def render(rows, args, since):
+    L = [f"# Advisory feed ({dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC)", "",
+         f"Filter: cwe={args.cwe} ecosystem={args.ecosystem or 'any'} repo={args.repo or 'any'} package={args.package or 'any'} "
+         f"severity={args.severity or 'any'} {args.field}>={since:%Y-%m-%d %H:%M}" if since else "Filter: no date limit", f"Rows: {len(rows)}", "",
+         "| GHSA | Published | Sev | Ecosystem/package | Affected | Fixed | CWE | Summary | Fix commits/PRs |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for a in rows:
+        tag = " (repo)" if a["source"] == "repo" else ""
+        L.append("| " + " | ".join(cell(x) for x in [
+            a["id"] + tag + (f" ({', '.join(a['cve'])})" if a["cve"] else ""), a["published"][:10], a["severity"],
+            ", ".join(a["packages"]), a["affected"], a["fixed"], ",".join(c.replace("CWE-", "") for c in a["cwes"]),
+            a["summary"], " ".join(a["fix_urls"]) or "-"]) + " |")
+    return "\n".join(L) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--cwe", default=DEFAULT_CWE, help="comma list of CWE numbers, or 'any' (default %(default)s)")
+    ap.add_argument("--ecosystem", action="append", help="e.g. npm, pip, Maven, Go, RubyGems, Packagist (repeatable)")
+    ap.add_argument("--repo", action="append", help="owner/repo substring (repeatable)")
+    ap.add_argument("--package", help="package name substring")
+    ap.add_argument("--since", help="YYYY-MM-DD; overrides state")
+    ap.add_argument("--field", choices=["published", "modified"], default="published")
+    ap.add_argument("--severity", help="low|moderate|high|critical, comma list, 'high+' = high and above")
+    ap.add_argument("--out", default=str(ROOT / "notes/advisory-feed.md"), help="markdown output ('-' = stdout)")
+    ap.add_argument("--json", action="store_true", help="JSON to stdout (or --out when it ends in .json)")
+    ap.add_argument("--no-update", action="store_true", help="skip git fetch")
+    ap.add_argument("--repo-advisories", action="append", metavar="OWNER/REPO", help="also query gh api security-advisories")
+    ap.add_argument("--save-state", action="store_true", help="store run time even with --since")
+    ap.add_argument("--reset-state", action="store_true")
+    args = ap.parse_args()
+
+    if not args.no_update:
+        update()
+    state = {}
+    if STATE.exists() and not args.reset_state:
+        try:
+            state = json.loads(STATE.read_text())
+        except ValueError:
+            pass
+    now = dt.datetime.now(dt.timezone.utc)
+    if args.since:
+        since = dt.datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+    else:
+        since = parse_ts(state.get(args.field)) or now - dt.timedelta(days=30)
+    cwes = None if args.cwe == "any" else {f"CWE-{c.strip().removeprefix('CWE-')}" for c in args.cwe.split(",") if c.strip()}
+    sevs = sev_filter(args.severity)
+
+    items = {a["id"]: a for a in load_db()}
+    for r in args.repo_advisories or []:
+        for a in gh_repo_advisories(r):
+            items.setdefault(a["id"], a)
+    rows = sorted((a for a in items.values() if match(a, args, cwes, sevs, since)), key=lambda a: a[args.field], reverse=True)
+
+    if args.json:
+        text = json.dumps(rows, indent=1) + "\n"
+    else:
+        text = render(rows, args, since)
+    if args.out == "-" or (args.json and not args.out.endswith(".json")):
+        sys.stdout.write(text)
+    else:
+        pathlib.Path(args.out).write_text(text)
+        print(f"{len(rows)} advisories since {since:%Y-%m-%d} ({args.field}) -> {args.out}")
+    if not args.since or args.save_state:
+        state[args.field] = now.isoformat()
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps(state))
+
+
+if __name__ == "__main__":
+    main()

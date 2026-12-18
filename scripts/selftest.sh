@@ -56,4 +56,6 @@ step "eval harness"
 step "SVG well-formed"
 for s in assets/*.svg; do "$PY" -c "import sys,xml.dom.minidom as m; m.parse(sys.argv[1])" "$s"; echo "ok $s"; done
 
+bash "$(dirname "$0")/selftest-tools.sh" || exit 1
+
 printf '\nALL CHECKS PASSED\n'

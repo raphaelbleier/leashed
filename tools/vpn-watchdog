@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# VPN watchdog for the proxy chain. Probes the exit IP through the chain (same leg as
+# check-chain.sh step 1). Only when the probe fails: flag + notify,
+# recreate bb-egress on a live SOCKS address (the way your session script does it), re-prove the exit,
+# clear the flag, log to active/CHANGELOG.md. Fail closed: a chain whose exit is missing or
+# equals the home IP stays "down"; nothing here ever opens a direct path.
+# The probe needs active/selftest-echo (api.ipify.org is only in that scope).
+set -uo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+DATA=${LEASHED_DATA:-./data}
+FLAG="$DATA/enforcer/VPN-DOWN"
+INTERVAL=60; ONCE=0; DRY=0; SIM=0
+
+usage() {
+  cat <<'E'
+usage: vpn-watchdog [--interval SEC] [--once] [--dry-run] [--simulate-fail] [--flag PATH]
+  Loop (default every 60 s): check the VPN exit IP through the chain. On failure write
+  ${LEASHED_DATA:-./data}/enforcer/VPN-DOWN, notify-send, pick a live SOCKS IP, recreate the
+  bb-egress stack, re-prove the exit, remove the flag, log to active/CHANGELOG.md.
+  --once            one check (and recovery if down), then exit; exit 0 healthy/recovered, 1 still down, 2 cannot probe
+  --dry-run         on failure do flag+notify and print the rotation plan, but do not recreate or log; flag is removed again
+  --simulate-fail   treat the probe as failed (for testing with --dry-run)
+  --flag PATH       flag file location (default the path above)
+E
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --interval) INTERVAL="${2:?}"; shift 2 ;;
+    --once) ONCE=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --simulate-fail) SIM=1; shift ;;
+    --flag) FLAG="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+exit_ip() { docker exec bb-toolbox curl -sf -m 15 -x http://127.0.0.1:8081 --cacert /ca/enforcer-ca.pem https://api.ipify.org 2>/dev/null || true; }
+log() { echo "$(date '+%F %T') vpn-watchdog: $*"; }
+valid_vpn_ip() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$1" != "$(curl -s -m 10 https://api.ipify.org)" ]]; }
+
+# Probe once with a short retry, so one dropped request is not an outage.
+probe() {
+  local ip
+  [[ "$SIM" == 1 ]] && return 1
+  [[ "$(docker inspect -f '{{.State.Running}}' bb-egress 2>/dev/null)" == true ]] || return 1
+  for _ in 1 2 3; do
+    ip="$(exit_ip)"; valid_vpn_ip "$ip" && { PROBE_IP="$ip"; return 0; }
+    sleep 3
+  done
+  return 1
+}
+
+# Live SOCKS address, as above; the current one is tried last when $1=skip.
+pick_addr() {
+  local cur="" a
+  cur="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' bb-egress 2>/dev/null | sed -n 's/^PROXY=.*@\([0-9.]*\):[0-9]*$/\1/p')"
+  local cands=() later=()
+  for a in $(getent ahostsv4 "$SOCKS_HOST" | awk '{print $1}' | sort -u); do
+    if [[ "$1" == skip && "$a" == "$cur" ]]; then later+=("$a"); else cands+=("$a"); fi
+  done
+  for a in "${cands[@]}" "${later[@]}"; do
+    timeout 5 bash -c "</dev/tcp/$a/$SOCKS_PORT" 2>/dev/null && { echo "$a"; return 0; }
+  done
+  return 1
+}
+
+recover() {
+  local skip="$1" addr new
+  set -a; . "$ROOT/secrets/proxy.env"; set +a
+  addr="$(pick_addr "$skip")" || { log "no reachable SOCKS address for the provider host; staying down"; return 1; }
+  if [[ "$DRY" == 1 ]]; then log "dry-run: would recreate bb-egress with SOCKS_ADDR=$addr (docker compose up -d)"; return 0; fi
+  export SOCKS_ADDR="$addr"
+  (cd "$ROOT" && { docker compose up -d --quiet-pull >/dev/null 2>&1 || docker compose up -d >/dev/null 2>&1; })
+  docker exec -u root bb-toolbox chown 1000:1000 /home/pentester /home/pentester/.config 2>/dev/null || true
+  sleep 5
+  for _ in 1 2 3 4 5; do
+    new="$(exit_ip)"
+    if valid_vpn_ip "$new"; then RECOVERED_IP="$new"; RECOVERED_ADDR="$addr"; return 0; fi
+    sleep 3
+  done
+  log "exit still not a VPN IP after recreate (got '${new:-none}'); staying down, failing closed"
+  return 1
+}
+
+check_once() {
+  [[ -e "$ROOT/active/selftest-echo" ]] || { log "cannot probe: activate selftest-echo (ln -s ../engagements/selftest-echo $ROOT/active/)"; return 2; }
+  if probe; then
+    log "ok, exit $PROBE_IP"
+    [[ -e "$FLAG" && "$DRY" != 1 ]] && { rm -f "$FLAG"; log "stale $FLAG removed"; }
+    FAILS=0
+    return 0
+  fi
+  log "exit probe FAILED"
+  mkdir -p "$(dirname "$FLAG")"
+  echo "$(date -Is) exit probe failed; watchdog recovering" > "$FLAG"
+  notify-send -u critical "bb vpn-watchdog" "VPN exit down; rotating SOCKS address" 2>/dev/null || true
+  local skip=""; [[ "${FAILS:-0}" -ge 1 ]] && skip=skip
+  FAILS=$(( ${FAILS:-0} + 1 ))
+  if recover "$skip"; then
+    if [[ "$DRY" == 1 ]]; then rm -f "$FLAG"; log "dry-run: flag removed again, nothing changed"; return 0; fi
+    rm -f "$FLAG"; FAILS=0
+    echo "- $(date '+%F %T') vpn-watchdog: exit probe failed, recreated bb-egress on SOCKS $RECOVERED_ADDR, exit now $RECOVERED_IP (VPN-DOWN flag cleared)" >> "$ROOT/active/CHANGELOG.md"
+    log "recovered, exit $RECOVERED_IP via $RECOVERED_ADDR"
+    return 0
+  fi
+  return 1
+}
+
+FAILS=0
+if [[ "$ONCE" == 1 ]]; then check_once; exit $?; fi
+log "watching every ${INTERVAL}s (flag $FLAG)"
+while true; do check_once; sleep "$INTERVAL"; done
