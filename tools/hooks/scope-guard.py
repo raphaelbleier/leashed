@@ -10,9 +10,9 @@ confirm the call) or "block" (refuse the call outright).
 
 In "warn" mode the command has already run by the time the warning is read.
 This hook is a tripwire, not a barrier: it tells you a slip happened. Only
-"ask" and "block" can prevent the call. There is no other scope control in the
-system — the agent host's model is the agent, and nothing sits between it and
-the network.
+"ask" and "block" can prevent the call. The hard scope boundary is the
+enforcer in the proxy chain (tools/enforcer/enforcer.py), and it only covers
+traffic that goes through the chain.
 
 Finding the active scope, in order:
   1. $LEASHED_SCOPE                       (explicit path; set it)
