@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use Leashed in research, please cite it as below."
+title: "Leashed: guardrails for AI bug bounty agents"
+type: software
+authors:
+  - family-names: Bleier
+    given-names: Raphael
+license: Apache-2.0
+date-released: 2026-12-18

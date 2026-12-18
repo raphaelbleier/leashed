@@ -1,0 +1,23 @@
+Leashed
+Copyright 2026 Raphael Bleier
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material
+--------------------
+
+skills/hunt-idor/SKILL.md is adapted from the "hunt-idor" skill of Claude-BugHunter
+(https://github.com/elementalsouls/Claude-BugHunter), by Sachin Sharma (elementalsouls).
+Claude-BugHunter is dual-licensed: code under the MIT License, documentation and skill
+content under Creative Commons Attribution 4.0 International (CC BY 4.0). The skill text
+used here falls under CC BY 4.0. The upstream licence text is in
+third_party/claude-bughunter/LICENSE-CONTENT and the upstream NOTICE is in
+third_party/claude-bughunter/NOTICE. Changes made: company names, public report numbers and
+payout figures were removed, a credit header was added, and cross-references were left as
+in the source. The upstream MIT-licensed code is not included in this repository.
+
+skills/triage-validation/SKILL.md condenses ideas from the vulnerability triage brocards
+published in the Trail of Bits skills repository (https://github.com/trailofbits/skills).
+The text here is a paraphrase. See that repository for its licence.
+
+The remaining skills, hooks, tools and documents are original to this project.
