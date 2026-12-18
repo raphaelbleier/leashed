@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""finding-lint: check finding.yaml records (stdlib only, no network).
+
+    tools/finding-lint <finding-dir|finding.yaml> [...]
+    tools/finding-lint --all [--quiet]       every engagements/*/findings/<id>/ and findings/evidence/<id>/
+
+Schema (flat YAML, one `key: value` per line, all 16 keys present; empty value = unknown):
+  id program platform title severity cvss status report_state report_ref l_level verification
+  counterevidence dupcheck_date repro_date blocker note
+  status        draft|validated|repro_ok|ready|submitted|triaged|resolved|duplicate|informative|na|killed
+  report_state  none|submitted|accepted|rejected|duplicate
+  l_level       L0..L4            verification  verified|unverified|blocked|not_assessed|false_positive
+  blocker       none|h1-trial|bc-queue|it-limit|program        dates  YYYY-MM-DD
+Errors (exit 1): missing file or key, invalid enum/date, id != dir name, empty id/status, status vs
+report_state contradiction, and for status `ready`: l_level L4, dupcheck_date, and evidence/manifest.json that
+passes tools/evidence-verify (hashes ok, a `control` row). Warnings never fail the run.
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dash_lib import evidence, fyaml  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def lint(fdir):
+    errs, warns = [], []
+    p = fyaml.path_of(fdir)
+    if not os.path.isfile(p):
+        return [f"missing {fyaml.NAME}"], warns
+    d, perr = fyaml.loads(open(p, encoding="utf-8", errors="replace").read())
+    errs += perr
+    for k in fyaml.FIELDS:
+        if k not in d:
+            errs.append(f"missing field: {k}")
+    for k in d:
+        if k not in fyaml.FIELDS:
+            warns.append(f"unknown field: {k}")
+    for k, allowed in fyaml.ENUMS.items():
+        v = d.get(k, "")
+        if v and v not in allowed:
+            errs.append(f"invalid {k}: {v!r} (allowed: {'|'.join(allowed)})")
+    for k in fyaml.DATES:
+        v = d.get(k, "")
+        if v and not re.fullmatch(r"20\d\d-[01]\d-[0-3]\d", v):
+            errs.append(f"invalid {k}: {v!r} (YYYY-MM-DD)")
+    for k in ("id", "status"):
+        if k in d and not d[k]:
+            errs.append(f"empty required field: {k}")
+    if d.get("id") and d["id"] != os.path.basename(os.path.normpath(fdir)):
+        errs.append(f"id {d['id']!r} != directory name {os.path.basename(os.path.normpath(fdir))!r}")
+    st, rs = d.get("status", ""), d.get("report_state", "")
+    if st in fyaml.ON_PLATFORM and rs == "none":
+        errs.append(f"status {st} but report_state none")
+    if st in ("draft", "validated", "repro_ok", "ready") and rs and rs != "none":
+        errs.append(f"status {st} (not filed) but report_state {rs}")
+    if st == "duplicate" and rs and rs != "duplicate":
+        errs.append(f"status duplicate but report_state {rs}")
+    if st in fyaml.ON_PLATFORM and not d.get("report_ref"):
+        warns.append("filed on a platform but report_ref empty")
+    if d.get("cvss") and not d["cvss"].startswith("CVSS:"):
+        warns.append("cvss should be a vector string starting with CVSS:")
+    if st == "ready":
+        if d.get("l_level") != "L4":
+            errs.append("status ready needs l_level L4 (validator + independent reproduction)")
+        if not d.get("dupcheck_date"):
+            errs.append("status ready needs dupcheck_date (findings/<id>/dupcheck.txt)")
+        ve, vw, _ = evidence.verify(fdir)
+        errs += ["evidence: " + e for e in ve]
+        warns += ["evidence: " + w for w in vw]
+    else:
+        for k in ("title", "platform", "program", "verification", "l_level"):
+            if k in d and not d[k] and st not in ("killed",):
+                warns.append(f"{k} empty (unknown)")
+        if os.path.exists(os.path.join(fdir, evidence.MANIFEST)):
+            ve, vw, _ = evidence.verify(fdir)
+            warns += ["evidence: " + e for e in ve + vw]
+    if st in ("validated", "repro_ok") and not d.get("dupcheck_date"):
+        warns.append("no dupcheck_date yet")
+    return errs, warns
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if a else 2
+    quiet = "--quiet" in a
+    a = [x for x in a if x != "--quiet"]
+    dirs = fyaml.finding_dirs(ROOT) if a == ["--all"] else [os.path.dirname(x) if x.endswith(fyaml.NAME) else x for x in a]
+    n_err = n_warn = 0
+    for fdir in dirs:
+        if not os.path.isdir(fdir):
+            print(f"ERROR {fdir}: not a directory")
+            n_err += 1
+            continue
+        errs, warns = lint(fdir)
+        rel = os.path.relpath(fdir, ROOT) if os.path.abspath(fdir).startswith(ROOT) else fdir
+        n_err += len(errs)
+        n_warn += len(warns)
+        for e in errs:
+            print(f"ERROR {rel}: {e}")
+        if not quiet:
+            for w in warns:
+                print(f"warn  {rel}: {w}")
+    print(f"finding-lint: {len(dirs)} finding(s), {n_err} error(s), {n_warn} warning(s)")
+    return 1 if n_err else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

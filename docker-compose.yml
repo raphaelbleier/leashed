@@ -1,0 +1,117 @@
+# Proxy chain for agent traffic. Start with `docker compose up -d`. Needs SOCKS_USER,
+# SOCKS_PASS, SOCKS_ADDR, SOCKS_PORT (your VPN provider's SOCKS5 account) and LEASHED_DATA
+# (default ./data) in the environment or an .env file.
+#
+#   browser / curl --> caido :8080 --(iptables redirect)--> enforcer :8082 --> tun0 --> your VPN SOCKS5
+#   toolbox / check --------------------------------------> enforcer :8081 -/
+#   toolbox raw TCP (proxychains) ------------------------> tcpgate  :1081 -/  (exact tcp_targets only)
+#
+# All services share egress's network namespace. Its firewall (EXTRA_COMMANDS)
+# lets only the enforcer (uid 1500) out through the tunnel; Caido (uid 996) is
+# redirected into the enforcer whatever its upstream settings say; everyone
+# else (toolbox uid 1000) reaches loopback only. Tunnel down = no way out.
+name: bb
+services:
+  egress:
+    image: xjasonlyu/tun2socks:v2.5.2
+    container_name: bb-egress
+    # Default bridge, not a compose network: a compose network puts Docker's
+    # resolver (127.0.0.11) in resolv.conf, which forwards from the host.
+    network_mode: bridge
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    ports: ["127.0.0.1:8080:8080"]   # Caido UI + proxy
+    environment:
+      PROXY: socks5://${SOCKS_USER}:${SOCKS_PASS}@${SOCKS_ADDR}:${SOCKS_PORT}
+      LOGLEVEL: warning
+      EXTRA_COMMANDS: >-
+        iptables-nft -A OUTPUT -d 127.0.0.0/8 -j ACCEPT &&
+        iptables-nft -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &&
+        iptables-nft -A OUTPUT -o eth0 -m owner --uid-owner 0 -j ACCEPT &&
+        iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 1500 -j ACCEPT &&
+        iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 996 -p tcp --dport 53 -j ACCEPT &&
+        iptables-nft -A OUTPUT -j REJECT &&
+        iptables-nft -t nat -A OUTPUT -p tcp -m owner --uid-owner 996 ! -d 127.0.0.0/8 ! --dport 53 -j REDIRECT --to-ports 8082
+    sysctls: { net.ipv6.conf.all.disable_ipv6: 1 }   # no v6 path around the v4 firewall
+    # UDP is not carried by the proxy; force DNS over TCP so it goes through the tunnel.
+    dns: ["1.1.1.1", "9.9.9.9"]
+    dns_opt: ["use-vc"]
+    restart: unless-stopped
+
+  enforcer:
+    image: mitmproxy/mitmproxy:12.3.1
+    container_name: bb-enforcer
+    network_mode: "service:egress"
+    depends_on: [egress]
+    user: "1500:1500"
+    entrypoint: ["mitmdump"]
+    command:
+      - --mode=regular@8081
+      - --mode=transparent@8082
+      - --set=confdir=/data/mitm
+      - --set=connection_strategy=lazy
+      - '--set=ignore_hosts=(^|\.)caido\.io(:\d+)?$$'
+      - -s=/addon/enforcer.py
+      - --flow-detail=0
+    environment: { HOME: /data }
+    volumes:
+      - ./tools/enforcer:/addon:ro
+      - ./engagements:/bb/engagements:ro
+      - ./active:/bb/active:ro
+      - ${LEASHED_DATA:-./data}/enforcer:/data
+      - ${LEASHED_DATA:-./data}/proxylog:/log
+    restart: unless-stopped
+
+  tcpgate:
+    # Raw TCP (SOCKS5 127.0.0.1:1081) only to exact host:port tcp_targets of active engagements.
+    image: mitmproxy/mitmproxy:12.3.1
+    container_name: bb-tcpgate
+    network_mode: "service:egress"
+    depends_on: [egress]
+    user: "1500:1500"
+    entrypoint: ["python3", "/addon/tcpgate.py"]
+    environment: { PYTHONPATH: /addon, PYTHONDONTWRITEBYTECODE: "1" }
+    volumes:
+      - ./tools/enforcer:/addon:ro
+      - ./engagements:/bb/engagements:ro
+      - ./active:/bb/active:ro
+      - ${LEASHED_DATA:-./data}/proxylog:/log
+    restart: unless-stopped
+
+  caido:
+    image: caido/caido:0.59.0
+    container_name: bb-caido
+    network_mode: "service:egress"
+    depends_on: [enforcer]
+    # System roots + the enforcer's CA, in case Caido verifies its upstream leg (rustls-native-certs).
+    environment: { SSL_CERT_FILE: /ca/caido-trust.pem }
+    volumes:
+      - ${LEASHED_DATA:-./data}/caido:/home/caido/.local/share/caido
+      - ${LEASHED_DATA:-./data}/ca:/ca:ro
+    restart: unless-stopped
+
+  toolbox:
+    image: bb-toolbox:latest
+    container_name: bb-toolbox
+    network_mode: "service:egress"
+    depends_on: [caido]
+    # The image entrypoint waits for the retired mitmproxy CA; bypass it.
+    entrypoint: ["sleep", "infinity"]
+    command: []
+    user: "1000:1000"
+    environment:
+      HTTP_PROXY: http://127.0.0.1:8080
+      HTTPS_PROXY: http://127.0.0.1:8080
+      http_proxy: http://127.0.0.1:8080
+      https_proxy: http://127.0.0.1:8080
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      CURL_CA_BUNDLE: /ca/caido-ca.pem
+      SSL_CERT_FILE: /ca/caido-ca.pem
+      REQUESTS_CA_BUNDLE: /ca/caido-ca.pem
+      NODE_EXTRA_CA_CERTS: /ca/caido-ca.pem
+      HOME: /home/pentester
+    volumes:
+      - ./engagements:/bb/engagements
+      - ${LEASHED_DATA:-./data}/ca:/ca:ro
+    restart: unless-stopped

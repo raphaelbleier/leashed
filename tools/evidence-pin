@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""evidence-pin: copy one request/response pair into a finding's evidence manifest (redacted, hashed).
+
+    tools/evidence-pin <finding-dir> --role baseline|proof|control|verification \
+        --request <file> --response <file> [--note "..."] [--caido-id N]
+
+Copies both files to <finding-dir>/evidence/raw/<NN>-<role>-request|response.<ext> with credentials redacted
+(Authorization, Cookie, Set-Cookie, API-key/CSRF headers, Bearer/Basic values, JWTs, and token/session/
+password/secret/signature-like JSON or form/query values -> [REDACTED]), appends a row with the sha256 of the
+redacted copies to evidence/manifest.json and bumps evidence_version. The source files are not changed.
+Check the redacted copies before attaching them (evidence-hygiene). Local files only, no network.
+"""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dash_lib import evidence  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("finding_dir")
+    ap.add_argument("--role", required=True, choices=evidence.ROLES)
+    ap.add_argument("--request", required=True)
+    ap.add_argument("--response", required=True)
+    ap.add_argument("--note", default="")
+    ap.add_argument("--caido-id", type=int, default=None)
+    a = ap.parse_args()
+    if not os.path.isdir(a.finding_dir):
+        sys.exit(f"evidence-pin: not a directory: {a.finding_dir}")
+    if not os.path.exists(os.path.join(a.finding_dir, "finding.yaml")):
+        print("evidence-pin: warning: no finding.yaml in this dir (tools/finding-lint)", file=sys.stderr)
+    try:
+        m, row = evidence.pin(a.finding_dir, a.role, a.request, a.response, a.note, a.caido_id)
+    except (OSError, ValueError) as e:
+        sys.exit(f"evidence-pin: {e}")
+    print(f"pinned row {row['n']} ({row['role']}): {row['request']}, {row['response']} "
+          f"({row['redactions']} redaction(s)); evidence_version {m['evidence_version']}")
+    if not row["redactions"]:
+        print("note: nothing was redacted; still look at the copies before attaching them")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""evidence-verify: check a finding's evidence/manifest.json against the files on disk.
+
+    tools/evidence-verify <finding-dir> [...]
+
+Exit 1 when a sha256 does not match, a listed file is missing, the manifest is absent/unreadable, or no row
+has role `control` (validators need a negative control). Prints REPORT STALE when any file under evidence/ is
+newer than the newest report text file (report.md, report-draft.md, intigriti-report.md, H1-FORM.md, ...):
+re-read the report against the new evidence. Local files only, no network.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dash_lib import evidence  # noqa: E402
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if a else 2
+    bad = 0
+    for fdir in a:
+        errs, warns, info = evidence.verify(fdir)
+        for e in errs:
+            print(f"FAIL {fdir}: {e}")
+        for w in warns:
+            print(w if w.startswith("REPORT STALE") else f"warn {fdir}: {w}")
+        for i in info:
+            print(f"     {fdir}: {i}")
+        print(f"{'FAIL' if errs else 'OK  '} {fdir}")
+        bad += bool(errs)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

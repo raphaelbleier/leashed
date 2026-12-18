@@ -1,0 +1,28 @@
+{
+  "env": {
+    "LEASHED_SCOPE_ENFORCE": "warn",
+    "LEASHED_BUDGET_ENFORCE": "block",
+    "LEASHED_DESTRUCTIVE": "block"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|WebFetch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$LEASHED_HOME/tools/hooks/target-guard.py\""
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$LEASHED_HOME/tools/hooks/scope-guard.py\""
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$LEASHED_HOME/tools/hooks/budget-guard.py\""
+          }
+        ]
+      }
+    ]
+  }
+}
