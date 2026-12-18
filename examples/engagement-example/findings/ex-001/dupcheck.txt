@@ -1,0 +1,4 @@
+dupcheck Program A "project settings webhook secret"
+disclosed reports: none found
+changelog: no entry for /settings
+(fictional example output)

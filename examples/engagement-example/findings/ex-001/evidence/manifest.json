@@ -1,0 +1,48 @@
+{
+ "finding": "ex-001",
+ "evidence_version": 3,
+ "rows": [
+  {
+   "n": 1,
+   "role": "baseline",
+   "request": "evidence/raw/01-baseline-request.txt",
+   "request_sha256": "8e1140bd2e73a981b73f8c1388cd78c517b3172b53c1d157c525dc545bbbe66f",
+   "source_request": "baseline-request.txt",
+   "response": "evidence/raw/01-baseline-response.txt",
+   "response_sha256": "5f68fee40a312e44fdf8b161b6a2182ccbc084275f43bf26f2e2e3f4e60b7590",
+   "source_response": "baseline-response.txt",
+   "note": "example baseline",
+   "caido_id": null,
+   "redactions": 1,
+   "pinned_at": "2026-12-18T08:28:56Z"
+  },
+  {
+   "n": 2,
+   "role": "proof",
+   "request": "evidence/raw/02-proof-request.txt",
+   "request_sha256": "6bfe92af95947573fdbe7903808393b4c6b8d73864e929d6564a6aaf8ccfbc86",
+   "source_request": "proof-request.txt",
+   "response": "evidence/raw/02-proof-response.txt",
+   "response_sha256": "ca53bbe443c7af419642ebf1500deeaa6d6a33217731878c158e7ffb5d687949",
+   "source_response": "proof-response.txt",
+   "note": "example proof",
+   "caido_id": null,
+   "redactions": 3,
+   "pinned_at": "2026-12-18T08:28:56Z"
+  },
+  {
+   "n": 3,
+   "role": "control",
+   "request": "evidence/raw/03-control-request.txt",
+   "request_sha256": "23c60a542621b4b8950013f212ba570f087315dd5c82c0b7b82f43d4a5b86439",
+   "source_request": "control-request.txt",
+   "response": "evidence/raw/03-control-response.txt",
+   "response_sha256": "431cf17579080b01578a762d3e9f451fb25ff81cc93ee0c8fb4806c86315ea38",
+   "source_response": "control-response.txt",
+   "note": "example control",
+   "caido_id": null,
+   "redactions": 0,
+   "pinned_at": "2026-12-18T08:28:56Z"
+  }
+ ]
+}

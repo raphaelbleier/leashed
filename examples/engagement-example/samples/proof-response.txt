@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"name":"BBMARKER-ex001-a1b2","webhook_secret":"demo-secret-value","token":"demo-token-value"}

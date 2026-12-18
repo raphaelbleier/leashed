@@ -1,0 +1,15 @@
+# Example engagement scope. Everything here is fictional (example.com is reserved for documentation).
+# In a real engagement this file is copied from the program's official scope page and never widened by hand.
+target: example.com
+status: active
+in_scope:
+  - app.example.com
+  - "*.api.example.com"
+out_of_scope:
+  - admin.app.example.com
+support_hosts:
+  - cdn.example.net        # static assets the in-scope app loads; passed through, never tested
+tcp_targets: []
+rules:
+  rate_limit_rps: 1
+  allow_exploit: false

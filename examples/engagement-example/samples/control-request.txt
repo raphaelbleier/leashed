@@ -1,0 +1,4 @@
+GET /api/v1/projects/42/settings HTTP/1.1
+Host: app.example.com
+X-Bug-Bounty: researcher-example
+

@@ -1,0 +1,16 @@
+id: ex-001
+program: Program A
+platform: example
+title: "Viewer role can read project webhook secrets via /settings despite a 403 on /secrets"
+severity: Medium
+cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+status: ready
+report_state: none
+report_ref: ""
+l_level: L4
+verification: verified
+counterevidence: ""
+dupcheck_date: 2026-01-15
+repro_date: 2026-01-15
+blocker: none
+note: "Fictional example for the linter and evidence tools. Not a real finding."
