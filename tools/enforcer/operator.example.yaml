@@ -1,0 +1,27 @@
+# Researcher infrastructure, never a target. Copy to ${LEASHED_DATA:-./data}/enforcer/operator.yaml
+# and keep only what you use. Exact host names, port 443 only, no identity headers. Without the
+# file none of these hosts is reachable through the enforcer.
+platform_hosts:          # any method
+  - hackerone.com
+  - api.hackerone.com
+  - app.intigriti.com
+  - yeswehack.com
+  - api.yeswehack.com
+  - bugcrowd.com
+  - hackenproof.com
+  - account.proton.me
+  - mail.proton.me
+  - challenges.cloudflare.com   # captcha widget on submit forms
+  # - your-org.okta.com         # your own test identity provider, never a shared wildcard
+infra_hosts:             # GET only; github.com serves only Caido release downloads
+  - github.com
+  - objects.githubusercontent.com
+  - release-assets.githubusercontent.com
+  - assets.caido.community
+oob:
+  # receiver_host: oob.example.com   # polled with GET while an engagement has oob on
+  callback_domains: []               # extra callback services to refuse in payloads
+scanner:
+  distinct_paths: 300                # per host and window while scanner is off
+  window_seconds: 600
+  budget_per_day: 5000               # per engagement while scanner is on
