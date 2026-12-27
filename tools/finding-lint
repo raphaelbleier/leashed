@@ -2,6 +2,7 @@
 """finding-lint: check finding.yaml records (stdlib only, no network).
 
     tools/finding-lint <finding-dir|finding.yaml> [...]
+    tools/finding-lint --gate <finding-dir>  submit gate on any status: exit 1 lists what is still missing
     tools/finding-lint --all [--quiet]       every engagements/*/findings/<id>/ and findings/evidence/<id>/
 
 Schema (flat YAML, one `key: value` per line, all 16 keys present; empty value = unknown):
@@ -12,20 +13,23 @@ Schema (flat YAML, one `key: value` per line, all 16 keys present; empty value =
   l_level       L0..L4            verification  verified|unverified|blocked|not_assessed|false_positive
   blocker       none|h1-trial|bc-queue|it-limit|program        dates  YYYY-MM-DD
 Errors (exit 1): missing file or key, invalid enum/date, id != dir name, empty id/status, status vs
-report_state contradiction, and for status `ready`: l_level L4, dupcheck_date, and evidence/manifest.json that
-passes tools/evidence-verify (hashes ok, a `control` row). Warnings never fail the run.
+report_state contradiction, a closed report (duplicate/informative/na) without counterevidence, and for status
+`ready` the gate (tools/dash_lib/gate.py): L4, verified, dupcheck.txt and dupcheck_date at most 3 days old,
+repro_date, poc-run-fresh.txt with a PASS verdict line, differing baseline/proof/control evidence with readable
+request and status lines, gate.yaml, a CVSS 3.1 vector and a matching severity (none|info|low|medium|high|
+critical|P1-P5). Warnings never fail the run.
 """
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dash_lib import evidence, fyaml  # noqa: E402
+from dash_lib import evidence, fyaml, gate  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def lint(fdir):
+def lint(fdir, gated=False):
     errs, warns = [], []
     p = fyaml.path_of(fdir)
     if not os.path.isfile(p):
@@ -44,7 +48,7 @@ def lint(fdir):
             errs.append(f"invalid {k}: {v!r} (allowed: {'|'.join(allowed)})")
     for k in fyaml.DATES:
         v = d.get(k, "")
-        if v and not re.fullmatch(r"20\d\d-[01]\d-[0-3]\d", v):
+        if v and not (re.fullmatch(r"20\d\d-[01]\d-[0-3]\d", v) and gate.real_date(v)):
             errs.append(f"invalid {k}: {v!r} (YYYY-MM-DD)")
     for k in ("id", "status"):
         if k in d and not d[k]:
@@ -62,15 +66,17 @@ def lint(fdir):
         warns.append("filed on a platform but report_ref empty")
     if d.get("cvss") and not d["cvss"].startswith("CVSS:"):
         warns.append("cvss should be a vector string starting with CVSS:")
-    if st == "ready":
-        if d.get("l_level") != "L4":
-            errs.append("status ready needs l_level L4 (validator + independent reproduction)")
-        if not d.get("dupcheck_date"):
-            errs.append("status ready needs dupcheck_date (findings/<id>/dupcheck.txt)")
-        ve, vw, _ = evidence.verify(fdir)
-        errs += ["evidence: " + e for e in ve]
-        warns += ["evidence: " + w for w in vw]
+    if st in ("duplicate", "informative", "na") and not d.get("counterevidence"):
+        errs.append(f"status {st} needs counterevidence (why it was closed; tools/lessons reads it)")
+    if st in fyaml.ON_PLATFORM and not os.path.exists(os.path.join(fdir, gate.NAME)):
+        warns.append(f"filed without a gate record ({gate.NAME})")
+    if st == "ready" or gated:
+        ge, gw = gate.check(fdir, d)
+        errs += ge
+        warns += gw
     else:
+        ce, cw = gate.cvss_check(d)
+        warns += ce + cw
         for k in ("title", "platform", "program", "verification", "l_level"):
             if k in d and not d[k] and st not in ("killed",):
                 warns.append(f"{k} empty (unknown)")
@@ -87,8 +93,8 @@ def main():
     if not a or a[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if a else 2
-    quiet = "--quiet" in a
-    a = [x for x in a if x != "--quiet"]
+    quiet, gated = "--quiet" in a, "--gate" in a
+    a = [x for x in a if x not in ("--quiet", "--gate")]
     dirs = fyaml.finding_dirs(ROOT) if a == ["--all"] else [os.path.dirname(x) if x.endswith(fyaml.NAME) else x for x in a]
     n_err = n_warn = 0
     for fdir in dirs:
@@ -96,7 +102,7 @@ def main():
             print(f"ERROR {fdir}: not a directory")
             n_err += 1
             continue
-        errs, warns = lint(fdir)
+        errs, warns = lint(fdir, gated)
         rel = os.path.relpath(fdir, ROOT) if os.path.abspath(fdir).startswith(ROOT) else fdir
         n_err += len(errs)
         n_warn += len(warns)

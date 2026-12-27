@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check the example engagement against the enforcer's scope logic and the hooks. Exit 1 on failure."""
+import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -53,4 +55,21 @@ want(hook("scope-guard.py", "curl https://app.example.com/")["offenders"] == [],
 want(hook("scope-guard.py", "curl https://evil.test/")["offenders"] == ["evil.test"], "scope-guard: out-of-scope host flagged")
 want(hook("budget-guard.py", "curl -X DELETE https://app.example.com/a")["action"] == "block", "budget-guard: DELETE refused")
 want(hook("budget-guard.py", "sqlmap -u https://app.example.com/?a=1 --dump")["action"] == "block", "budget-guard: sqlmap --dump refused")
+# submit gate: the example is complete, only its dates are old, so restamp a copy
+gtmp = Path(tempfile.mkdtemp())
+try:
+    f = gtmp / "ex-001"
+    shutil.copytree(EX / "findings" / "ex-001", f)
+    today = datetime.date.today().isoformat()
+    for name in ("finding.yaml", "dupcheck.txt"):
+        p = f / name
+        p.write_text(re.sub(r"(?m)^((?:dupcheck_date|repro_date|date): ).*$", rf"\g<1>{today}", p.read_text()))
+    lint = [sys.executable, str(ROOT / "tools" / "finding-lint"), "--gate", str(f)]
+    out = subprocess.run(lint, capture_output=True, text=True)
+    want(out.returncode == 0, "finding-lint --gate: example passes with current dates " + out.stdout.strip())
+    (f / "gate.yaml").unlink()
+    want(subprocess.run(lint, capture_output=True).returncode == 1, "finding-lint --gate: refused without gate.yaml")
+finally:
+    shutil.rmtree(gtmp, ignore_errors=True)
+
 sys.exit(1 if fails else 0)

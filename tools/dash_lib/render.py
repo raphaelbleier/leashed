@@ -129,7 +129,7 @@ def coverage():
                     tds.append("<td></td>")
                     continue
                 mark = "!" if r["noev"] else ("?" if r["bad"] else "")
-                tds.append(f'<td class="o-{esc(r["outcome"]) if not r["bad"] else "bad"}{" noev" if r["noev"] else ""}" '
+                tds.append(f'<td class="o-{esc(r["outcome"].split(":")[0].replace("waived", "not_applicable")) if not r["bad"] else "bad"}{" noev" if r["noev"] else ""}" '
                            f'title="{esc(r["outcome"])} | {esc(r["evidence"] or "NO EVIDENCE")} | {esc(r["date"])}">{mark}</td>')
             body.append(f'<tr><th class="wrap">{esc(s)}</th>{"".join(tds)}</tr>')
         warn = f' {badge(str(noev) + " without evidence", "bad")}' if noev else ""

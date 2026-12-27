@@ -4,7 +4,7 @@ platform: example
 title: "Viewer role can read project webhook secrets via /settings despite a 403 on /secrets"
 severity: Medium
 cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
-status: ready
+status: repro_ok
 report_state: none
 report_ref: ""
 l_level: L4

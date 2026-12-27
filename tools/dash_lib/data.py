@@ -278,8 +278,9 @@ def coverage():
             c = [x.strip() for x in line.split("\t")] + [""] * 5
             if n == 1 and c[0].lower() == "surface":
                 continue
-            rows.append({"surface": c[0], "class": c[1], "outcome": c[2].lower(), "evidence": c[3], "date": c[4],
-                         "bad": c[2].lower() not in OUTCOMES,
+            o = c[2].lower()
+            rows.append({"surface": c[0], "class": c[1], "outcome": o, "evidence": c[3], "date": c[4],
+                         "bad": o not in OUTCOMES and not (o.startswith("waived:") and o[7:].strip()),
                          "noev": c[2].lower() in NEGATIVE and not c[3]})
         out.append({"slug": s, "rows": rows})
     return out
@@ -354,6 +355,8 @@ def traffic(day, n=200, eng="", host="", status=""):
             d = json.loads(raw)
         except ValueError:
             continue
+        if d.get("ev") == "request":
+            continue  # its response, block or error line follows
         if eng and eng.lower() not in str(d.get("engagement", "")).lower():
             continue
         if host and host.lower() not in str(d.get("host", "")).lower():

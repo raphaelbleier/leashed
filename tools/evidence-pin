@@ -2,12 +2,15 @@
 """evidence-pin: copy one request/response pair into a finding's evidence manifest (redacted, hashed).
 
     tools/evidence-pin <finding-dir> --role baseline|proof|control|verification \
-        --request <file> --response <file> [--note "..."] [--caido-id N]
+        --request <file> --response <file> [--note "..."] [--caido-id N] [--identity A] [--marker STR]
 
 Copies both files to <finding-dir>/evidence/raw/<NN>-<role>-request|response.<ext> with credentials redacted
 (Authorization, Cookie, Set-Cookie, API-key/CSRF headers, Bearer/Basic values, JWTs, and token/session/
 password/secret/signature-like JSON or form/query values -> [REDACTED]), appends a row with the sha256 of the
 redacted copies to evidence/manifest.json and bumps evidence_version. The source files are not changed.
+A value from secrets/<engagement slug>*.env that survives redaction aborts the pin (exit 1, nothing written).
+--identity names who sent the request (A, B, viewer; "anon" is detected). --marker is your own harmless string
+that must show in a proof response and in no control response.
 Check the redacted copies before attaching them (evidence-hygiene). Local files only, no network.
 """
 import argparse
@@ -26,13 +29,16 @@ def main():
     ap.add_argument("--response", required=True)
     ap.add_argument("--note", default="")
     ap.add_argument("--caido-id", type=int, default=None)
+    ap.add_argument("--identity", default=None)
+    ap.add_argument("--marker", default=None)
     a = ap.parse_args()
     if not os.path.isdir(a.finding_dir):
         sys.exit(f"evidence-pin: not a directory: {a.finding_dir}")
     if not os.path.exists(os.path.join(a.finding_dir, "finding.yaml")):
         print("evidence-pin: warning: no finding.yaml in this dir (tools/finding-lint)", file=sys.stderr)
     try:
-        m, row = evidence.pin(a.finding_dir, a.role, a.request, a.response, a.note, a.caido_id)
+        m, row = evidence.pin(a.finding_dir, a.role, a.request, a.response, a.note, a.caido_id,
+                              a.identity, a.marker)
     except (OSError, ValueError) as e:
         sys.exit(f"evidence-pin: {e}")
     print(f"pinned row {row['n']} ({row['role']}): {row['request']}, {row['response']} "

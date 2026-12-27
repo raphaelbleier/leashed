@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """dupcheck: duplicate lookup + dup-pressure metric before a write-up (and before choosing a program).
 
-    tools/dupcheck <program> ["keyword words"] [--cwe 639,862] [--days 90] [--pressure-only]
+    tools/dupcheck <program> ["keyword words"] [--cwe 639,862] [--days 90] [--pressure-only] [--out <finding-dir>]
+
+--out writes <finding-dir>/dupcheck.txt with a header (date, queries, pressure, hits) that tools/finding-lint
+reads. Your own lines go under a "## notes" heading there; a re-run keeps them.
 
 <program> is an engagement slug (h1-example, ywh-example, bc-example) or PLATFORM:HANDLE
 (h1:example, ywh:example, bc:example, it:example). Keywords are matched (all words, case-insensitive)
@@ -24,7 +27,7 @@ Pressure label (reports per day, platform-wide over the last 90 days unless note
 Also importable: pressure(plat, handle) -> dict (gate-score uses it).
 Exit status 0 always; hits are listed, you decide.
 """
-import argparse, base64, datetime as dt, hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, base64, contextlib, datetime as dt, hashlib, io, json, os, pathlib, re, subprocess, sys, time, urllib.parse, urllib.request
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -226,6 +229,21 @@ def writeups(vendor_tokens, words):
     return sorted(out, reverse=True)
 
 
+def write_record(path, report, queries, pressure_label, hits):
+    """dupcheck.txt = parseable header + report; hand-written notes survive a re-run."""
+    notes = ""
+    if path.exists():
+        old = path.read_text(encoding="utf-8", errors="replace")
+        i = old.find("\n## notes")
+        if i >= 0:
+            notes = old[i + 1:]
+        elif not re.match(r"# dupcheck .*\ndate:", old) and old.strip():
+            notes = "## notes\n" + old
+    title, _, body = report.partition("\n")
+    head = f"{title}\ndate: {NOW:%Y-%m-%d}\nqueries: {queries}\npressure: {pressure_label}\nhits: {hits}\n"
+    path.write_text(head + body + ("\n" + notes if notes else ""), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
     ap.add_argument("program", help="engagement slug or PLATFORM:HANDLE")
@@ -235,7 +253,24 @@ def main():
     ap.add_argument("--pressure-only", action="store_true")
     ap.add_argument("--vendor", help="vendor token(s) for GHSA/writeups, comma list (default: handle)")
     ap.add_argument("--limit", type=int, default=15, help="max rows per section")
+    ap.add_argument("--out", metavar="FINDING_DIR", help="also write FINDING_DIR/dupcheck.txt")
     a = ap.parse_args()
+    if not a.out:
+        report(a)
+        return
+    if a.pressure_only or not a.keywords.split():
+        ap.error("--out needs keywords and a full lookup")
+    if not os.path.isdir(a.out):
+        ap.error(f"not a directory: {a.out}")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        label_, hits = report(a)
+    print(buf.getvalue(), end="")
+    write_record(pathlib.Path(a.out) / "dupcheck.txt", buf.getvalue(), " ".join(a.keywords.split()), label_, hits)
+
+
+def report(a):
+    """Print the lookup; -> (pressure label, number of items matching the query)."""
     plat, handle = resolve(a.program)
     words = [w.lower() for w in a.keywords.split()]
     vendor = [v.strip().lower() for v in (a.vendor or re.sub(r"(_bbp|_inc|_public|-public|-bbp)$", "", handle).replace("_", "-")).split(",")]
@@ -251,6 +286,7 @@ def main():
     if a.pressure_only:
         return
 
+    hits = 0
     its = None
     if plat == "h1":
         its = h1_items(handle)
@@ -269,6 +305,7 @@ def main():
             if words and not words_match(i["title"] + " " + i["summary"] + " " + i.get("target", ""), words):
                 continue
             rows.append(i)
+        hits += len(rows)
         print(f"- {len(its)} items fetched, {len(rows)} match")
         for i in rows[:a.limit]:
             d = i["submitted"].strftime("%Y-%m-%d") if i["submitted"] else "?"
@@ -279,6 +316,7 @@ def main():
     if adv is None:
         print("- advisory-feed failed (clone missing?)")
     else:
+        hits += len(adv)
         print(f"- {len(adv)} advisories for package ~ {','.join(vendor)}")
         for x in adv[:a.limit]:
             print(f"- {x['published'][:10]} {x['id']} {x['severity']} {','.join(x['packages'])[:40]} {x['summary'][:80]}")
@@ -288,10 +326,12 @@ def main():
     if ws is None:
         print("- index unavailable")
     else:
+        hits += len(ws)
         print(f"- {len(ws)} writeups for {','.join(vendor)}")
         for w in ws[:a.limit]:
             print(f"- {w[0]} {w[1][:80]} [{w[3][:40]}] {w[2]}")
     print("\nNote: nothing here finds a same-day duplicate of an undisclosed report; only pressure tells you the odds.")
+    return pr.get("label", "UNKNOWN"), hits
 
 
 if __name__ == "__main__":
