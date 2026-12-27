@@ -62,7 +62,7 @@ class Root(unittest.TestCase):
         self.assertIn("second-co", (self.data / "dash" / "engagements.html").read_text())
 
     def test_finding_lint_and_gadgets(self):
-        self.assertIn("engagements/second-co/findings/ex-001", self.run_tool("finding-lint", "--all"))
+        self.assertIn("1 finding(s), 0 error(s)", self.run_tool("finding-lint", "--all"))
         (self.root / "notes").mkdir()
         shutil.copy(REPO / "examples" / "primitives-example.md", self.root / "notes" / "primitives.md")
         self.assertIn("token-leak", self.run_tool("gadget-index", "--pairs"))
