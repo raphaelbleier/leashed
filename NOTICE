@@ -14,7 +14,7 @@ Claude-BugHunter is dual-licensed: code under the MIT License, documentation and
 under Creative Commons Attribution 4.0 International (CC BY 4.0). The skill text used here falls
 under CC BY 4.0. The upstream licence text is in third_party/claude-bughunter/LICENSE-CONTENT and
 the upstream NOTICE in third_party/claude-bughunter/NOTICE. Changes made: commands and procedures
-were rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band
+were rewritten to this repository's operating rules (no scanners, no brute force, no third-party
 callback services), company names, report numbers and payouts were removed from hunt-idor,
 programme-specific references were removed, and a credit header was added to each file.
 The upstream MIT-licensed code is not included in this repository.
@@ -26,8 +26,8 @@ directory. Changes: differential-review/SKILL.md has one added paragraph; the re
 coordinator SKILL.md was moved to the skill root and its links adjusted; plugin metadata, evals and
 agents/openai.yaml were left out; all other included files are unchanged. These copies are shared
 under CC BY-SA 4.0 (ShareAlike applies to those directories only). Not endorsed by Trail of Bits.
-skills/hunt-advanced, hunt-ai-agents, hunt-chains, hunt-identity-tenancy, hunt-integrations and
-authz-source-audit are original to this project. They cite public research by link and include no
+skills/hunt-advanced, hunt-ai-agents, hunt-chains, hunt-identity-tenancy, hunt-injection,
+hunt-integrations and authz-source-audit are original to this project. They cite public research by link and include no
 copied text.
 
 skills/triage-validation/SKILL.md condenses ideas from the vulnerability triage brocards
@@ -36,4 +36,10 @@ That repository is licensed under Creative Commons Attribution-ShareAlike 4.0
 International (CC BY-SA 4.0). The text here restates the ideas of brocards #2, #4 and #5
 in new words and copies no passages.
 
-The remaining hooks, tools and documents are original to this project.
+tools/takeover-check carries a fingerprint list that is a subset of the entries marked vulnerable in
+can-i-take-over-xyz (https://github.com/EdOverflow/can-i-take-over-xyz), by EdOverflow and
+contributors, licensed under Creative Commons Attribution 4.0 International (CC BY 4.0). Changes:
+suffixes and response texts were shortened; read on 2026-12-27. The rest of the file is original to
+this project.
+
+The remaining hooks, tools, the receiver in oob-worker/ and the documents are original to this project.

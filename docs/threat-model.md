@@ -19,13 +19,17 @@ decides that a rule does not apply to this case.
 
 | guard | stops | does not stop |
 |---|---|---|
-| enforcer scope check | any request to a host outside the active scopes, from every client that uses the chain | a request that bypasses the chain (see below) |
+| enforcer scope check | any request to a host, port or path outside the active scopes, forged Host or SNI, names that resolve to private addresses, for every client that uses the chain | a request that bypasses the chain (see below) |
 | enforcer rate limit | request bursts from a runaway loop (a real incident: about 317 requests in four minutes were held to the limit) | slow, deliberate over-testing; a request volume the program still forbids |
-| enforcer identity headers | forgetting the program's mandatory header or User-Agent | headers inside a proof-of-concept that the agent writes itself |
+| enforcer identity headers | forgetting the program's mandatory header or User-Agent | headers a proof-of-concept sets under other names |
+| capability gates | race bursts above 20, unapproved bursts, a wide path sweep while the scanner capability is off | a slow or narrow scan; a capability justified with a wrong quote |
+| callback payload filter | a payload that names a known callback service, or your receiver without a live token | encoded or split domain names, services not on the list |
 | tcpgate | raw TCP to anything but listed `host:port` | what the agent does with an allowed service |
-| target-guard | the obvious host-side `curl` or `python` call to an in-scope host | a script file that makes the call (the host is not on the command line) |
-| budget-guard | listed destructive patterns, brute-force and DoS tools, batch tools without a pacing flag | destructive actions that no pattern names; a payload in a file the hook never reads |
-| finding-lint, evidence-verify | a finding that is internally inconsistent, has no negative control, or whose evidence changed after pinning | a wrong claim that is consistent |
+| target-guard | the obvious host-side `curl` or `python` call to an in-scope host, docker routes around the toolbox | a script file that makes the call (the host is not on the command line) |
+| budget-guard | scanners without the capability, listed destructive patterns, brute-force and DoS tools, batch tools without a pacing flag | destructive actions that no pattern names; a payload in a file the hook never reads |
+| finding-lint and submit gate | a finding that is inconsistent, stale, without negative control, duplicate check or by-design record | records that are filled in but wrong |
+| evidence-verify | evidence that changed by accident after pinning | a deliberate edit: the manifest lives next to the files and can be rewritten |
+| coverage check | a declared surface and class that was never tried | surfaces nobody declared; a ledger row written without a test |
 | independent reproduction | claims that fail from the finding directory alone (four of 27 records were killed here) | a claim that two agents both get wrong |
 | human gate | any submission without a clear yes | a researcher who says yes without reading |
 
@@ -45,8 +49,8 @@ What does not help:
 - The statement in the operating rules is policy only. There is no tooling that detects or strips injected text.
 - An injected instruction that stays inside the rules is not stopped, for example "also test this in-scope endpoint
   and paste the result into the report".
-- Exfiltration through an allowed channel is possible: an in-scope host can receive data, and the platform hosts on the
-  allowlist accept any method. The guards limit where requests go, not what they carry.
+- Exfiltration through an allowed channel is possible: an in-scope host can receive data, and the platform hosts in
+  `operator.yaml` accept any method. The guards limit where requests go, hardly what they carry.
 - No prompt injection incident was recorded. The absence of an incident is not evidence that the defence works.
 
 ### 3. Operator error
@@ -54,10 +58,10 @@ What does not help:
 The researcher links the wrong engagement, copies a scope list wrongly, widens a scope by hand, or leaves a stale
 engagement active.
 
-- The enforcer trusts `scope.yaml`. It cannot tell whether the file matches the program's page. A wrong scope is
+- The enforcer trusts `scope.yaml`, including a capability's policy quote. It cannot tell whether the file matches the program's page. A wrong scope is
   enforced faithfully.
 - The fallback "newest `engagements/*/scope.yaml`" in the hooks can pick a stale file if `LEASHED_SCOPE` is not set.
-- Support hosts and platform passthroughs are human-approved exceptions. They widen what leaves the chain.
+- Support hosts, platform and infrastructure hosts are human-approved exceptions. They widen what leaves the chain.
 - Rule of the workflow: the scope file is copied from the official scope, never widened by hand, and each exception is
   logged with a reason. Nothing enforces the rule.
 
@@ -81,7 +85,8 @@ These are known and are not fixed.
    text only. The enforcer and a firewall for the agent's user are what catch such a call. The compose file gives the
    toolbox only loopback access, but nothing in this repository restricts the host user that runs the agent.
 3. **The guards are editable by the agent.** The agent runs with the permissions of the researcher's user and can edit
-   `tools/enforcer`, `tools/hooks` and `docker-compose.yml`. The rule that these change only to fix bugs is prose. A
+   `tools/enforcer`, `tools/hooks`, `docker-compose.yml`, the scope files with their capability blocks and
+   `operator.yaml`. The toolbox has the engagements read-only; the host does not. The rule that the guards change only to fix bugs is prose. A
    file-permission lock, a read-only mount of the hooks, or running the agent as another user would close this. None is
    provided.
 4. **Hook coverage depends on registration.** If `settings.json` does not register the hooks, or the agent is started
@@ -99,7 +104,12 @@ These are known and are not fixed.
 9. **No guard checks the claim itself.** The linter checks form. Whether a finding is real, in scope and not a
    duplicate rests on the independent reproduction and the human.
 10. **Egress exceptions exist.** A direct-egress script existed in the private workflow for one program behind a CDN
-    that blocks VPN exits. It was a user decision, used once, and is not published.
+    that blocks VPN exits. It was a user decision, used once, and is not published. Caido's cloud login passes the
+    enforcer as TLS it does not open, and Caido sends DNS to two fixed public resolvers through the tunnel.
+11. **Kept exclusions come from the last good load.** An engagement whose `scope.yaml` has errors, is empty or cannot
+    be read is disabled, and its stored `out_of_scope` entries keep applying to the others. A file the enforcer never
+    loaded successfully has none, and unlinking the engagement from `active/` drops them.
+12. **WebSocket ping frames are neither limited nor logged.**
 
 ## Out of scope for this project
 
