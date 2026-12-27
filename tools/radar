@@ -26,7 +26,7 @@ State and diff copies: ${LEASHED_DATA:-./data}/radar/. Binaries: ${LEASHED_DATA:
 import argparse, datetime as dt, fcntl, glob, json, os, pathlib, re, shutil, subprocess, sys, urllib.parse, urllib.request, urllib.error
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 DATA = pathlib.Path(os.environ.get("LEASHED_DATA", LEASHED_DATA))
 RAD = pathlib.Path(os.environ.get("LEASHED_RADAR_DIR", DATA / "radar"))
 BTD = DATA / "bounty-targets-data"

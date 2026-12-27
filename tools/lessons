@@ -20,7 +20,7 @@ import re
 import sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(TOOLS)
+ROOT = os.environ.get("LEASHED_ROOT") or os.path.dirname(TOOLS)
 sys.path.insert(0, TOOLS)
 OUT = os.path.join(ROOT, "notes", "lessons.md")
 STATE = (LEASHED_DATA + "/submit-watch/state.json")

@@ -8,7 +8,7 @@ limit (Intigriti) when that is stricter.
 """
 import json, os, pathlib, re, sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 RAW, ENG = ROOT / "programs/_raw", ROOT / "engagements"
 USER = {"intigriti": os.environ.get("LEASHED_HANDLE_IT", "your-handle"), "yeswehack": os.environ.get("LEASHED_HANDLE_YWH", "your-handle")}
 

@@ -2,7 +2,7 @@
 # Prove the proxy chain against the harmless selftest-echo engagement only
 # (postman-echo.com, api.ipify.org). Never point this at a program target.
 set -uo pipefail
-ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+ROOT="${LEASHED_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}"
 fail=0
 ok()  { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fail=1; }

@@ -6,7 +6,7 @@
 # equals the home IP stays "down"; nothing here ever opens a direct path.
 # The probe needs active/selftest-echo (api.ipify.org is only in that scope).
 set -uo pipefail
-ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+ROOT="${LEASHED_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}"
 DATA=${LEASHED_DATA:-./data}
 FLAG="$DATA/enforcer/VPN-DOWN"
 INTERVAL=60; ONCE=0; DRY=0; SIM=0

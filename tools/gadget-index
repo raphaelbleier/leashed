@@ -24,7 +24,7 @@ import os
 import re
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get("LEASHED_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # tag -> (one-line meaning, inference regex). Keep in sync with hunt-chains SKILL.md.
 TAXONOMY = {

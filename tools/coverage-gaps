@@ -32,7 +32,7 @@ import os
 import re
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get("LEASHED_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENG = os.path.join(ROOT, "engagements")
 PROXYLOG = os.environ.get("LEASHED_PROXYLOG") or os.environ.get("LEASHED_DATA", "./data") + "/proxylog"
 TRAFFIC_NEEDS_LEDGER = 100  # requests; fewer is recon, not a test session

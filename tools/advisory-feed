@@ -34,7 +34,7 @@ import argparse, csv, datetime as dt, gzip, hashlib, io, json, os, pathlib, re, 
 import urllib.error, urllib.parse, urllib.request
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 SRC = pathlib.Path(os.environ.get("LEASHED_ADVISORY_DIR", (LEASHED_DATA + "/src/advisory-database")))
 STATE = pathlib.Path(os.environ.get("LEASHED_ADVISORY_STATE", (LEASHED_DATA + "/src/advisory-feed.state.json")))
 REPO_URL = "https://github.com/github/advisory-database.git"

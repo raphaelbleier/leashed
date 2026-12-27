@@ -23,7 +23,7 @@ step "hook and enforcer self-tests"
 "$PY" tools/hooks/target-guard.py --selftest
 
 step "hooks, gate, intel tools, skills"
-for t in hooks_test gates_test intel_test skills_check; do "$PY" -B "scripts/tests/$t.py"; done
+for t in hooks_test gates_test intel_test root_test skills_check; do "$PY" -B "scripts/tests/$t.py"; done
 
 step "enforcer through real mitmproxy flows"
 if docker info >/dev/null 2>&1; then "$PY" -B scripts/tests/enforcer_test.py; else echo "SKIPPED: needs Docker"; fi

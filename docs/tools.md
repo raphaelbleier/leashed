@@ -9,10 +9,15 @@ Everything under `tools/` that is not an enforcer or a hook. The enforcer, hooks
 - Network column: **none** = reads local files only; **platform API** = talks to a bug bounty platform, public registry, archive or DNS-over-HTTPS service, never to a target; **target** = sends requests to in-scope hosts, only through the proxy chain (toolbox container -> Caido -> enforcer -> VPN), so scope, identity header and rate limit apply.
 - Tools that write reports put them in `engagements/<slug>/work/` or `notes/`. None of them submits anything or activates an engagement.
 
+## Using one checkout for another tree
+
+`LEASHED_ROOT` names the directory with `engagements/`, `active/`, `notes/`, `findings/` and `secrets/`. When it is set, every tool reads and writes there; when it is unset, the root is the checkout the tool lies in. Sibling tools, the enforcer, `dash_static`, `clientside-hooks` and `saml-idp` always come from the tool's own directory. `tools/dash` takes the submit-queue and `tools/submit-watch` from the root as well, and `LEASHED_DASH_ROOT` still wins for it. `tools/oob` also accepts `BB_ROOT`. A private repository can therefore keep its data and link `tools/<name>` to a small launcher that sets the variables and runs the tool from a public checkout. The hooks take their project directory from the host as before. `scripts/tests/root_test.py` covers this.
+
 ## Environment variables
 
 | Variable | Used by | Meaning |
 |---|---|---|
+| `LEASHED_ROOT` | most tools | root of the engagement tree, default the checkout |
 | `LEASHED_DATA` | most tools | data directory, default `./data` |
 | `LEASHED_PROXYLOG` | authz-diff, proxylog2openapi, jswatch (via `LEASHED_DATA/proxylog`) | directory with `proxy-*.jsonl` written by the enforcer/Caido logger |
 | `H1_API_USER`, `H1_API_TOKEN` | dupcheck, bootstrap-engagement, program-watch | HackerOne API credentials, read from `secrets/platform-tokens.env` (KEY=VALUE lines) |

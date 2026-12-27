@@ -6,9 +6,9 @@ and engagements/<slug>/rules.md (headers, account access, out-of-scope, grid).
 Never overwrites an existing scope.yaml: that file is a human decision, and a
 re-run must not silently widen or narrow a boundary someone already edited.
 """
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 ENG = ROOT / "engagements"
 
 HOST = re.compile(r"^(?:https?://)?([A-Za-z0-9_.*-]+\.[A-Za-z]{2,}|\*\.[A-Za-z0-9_.-]+)")
