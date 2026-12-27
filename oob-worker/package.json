@@ -1,0 +1,14 @@
+{
+  "name": "oob-worker",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "python3 ../scripts/tests/oob_test.py"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}
