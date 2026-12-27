@@ -18,7 +18,7 @@ import os
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 import argparse, gzip, html.parser, json, pathlib, re, subprocess, sys, urllib.parse, urllib.request
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 BASE = pathlib.Path((LEASHED_DATA + "/docs"))
 EXT = {".md", ".mdx", ".txt", ".rst", ".yaml", ".yml", ".json", ".html", ".adoc"}
 UA = {"User-Agent": "bb-docs-grab/1"}

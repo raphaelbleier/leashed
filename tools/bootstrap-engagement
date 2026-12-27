@@ -15,7 +15,8 @@ scope.yaml is the authorization boundary and must be read by a human or the hunt
 import argparse, base64, datetime as dt, importlib.util, json, os, pathlib, re, sys, time, urllib.error, urllib.request
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
+CODE = pathlib.Path(__file__).resolve().parent  # sibling tools, never under LEASHED_ROOT
 ENG, SECRETS = ROOT / "engagements", ROOT / "secrets"
 TOKENS = SECRETS / "platform-tokens.env"
 BTD = pathlib.Path((LEASHED_DATA + "/bounty-targets-data/data"))
@@ -27,7 +28,7 @@ PLAT_NAME = {"h1": "HackerOne", "it": "Intigriti", "ywh": "YesWeHack", "bc": "Bu
 
 
 def _load(name, file):  # reuse helpers of the sibling tools without touching them
-    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / file)
+    spec = importlib.util.spec_from_file_location(name, CODE / file)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m

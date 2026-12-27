@@ -35,7 +35,8 @@ import argparse, datetime as dt, importlib.util, json, os, pathlib, re, subproce
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 from urllib.parse import urlsplit, parse_qsl
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
+CODE = pathlib.Path(__file__).resolve().parent  # sibling tools, never under LEASHED_ROOT
 LOGDIR = pathlib.Path(os.environ.get("LEASHED_PROXYLOG", (LEASHED_DATA + "/proxylog")))
 PROXY = "http://127.0.0.1:8080"  # Caido, inside bb-toolbox's network namespace
 SAFE = {"GET", "HEAD"}
@@ -240,7 +241,7 @@ def request_mismatch(base_hdrs, x_hdrs, x_anon):
 
 # ---------- engagement, profile, log ----------
 def load_enforcer():
-    spec = importlib.util.spec_from_file_location("bb_enforcer", ROOT / "tools/enforcer/enforcer.py")
+    spec = importlib.util.spec_from_file_location("bb_enforcer", CODE / "enforcer/enforcer.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # read-only reuse of the scope matcher; no mitmproxy import at top level
     return mod

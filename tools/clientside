@@ -16,7 +16,7 @@ engagements/<slug>/work/clientside/<session>-<UTC time>.jsonl (or --out). Token-
 """
 import argparse, datetime as dt, json, os, pathlib, re, subprocess, sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 CFG = ROOT / ".playwright" / "cli.clientside.config.json"
 PW = os.path.expanduser("~/.npm-global/bin/playwright-cli")
 ENV = dict(os.environ, PATH=os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.npm-global/bin"))

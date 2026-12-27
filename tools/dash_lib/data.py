@@ -10,7 +10,7 @@ import time
 
 from . import fyaml
 
-ROOT = os.environ.get("LEASHED_DASH_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.environ.get("LEASHED_DASH_ROOT") or os.environ.get("LEASHED_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENG = os.path.join(ROOT, "engagements")
 ACTIVE = os.path.join(ROOT, "active")
 PROXYLOG = (LEASHED_DATA + "/proxylog")

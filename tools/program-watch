@@ -12,7 +12,7 @@ import argparse, base64, concurrent.futures as cf, datetime as dt, fcntl, hashli
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 import pathlib, re, subprocess, sys, time, urllib.error, urllib.request
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 DATA = pathlib.Path(LEASHED_DATA)
 WATCH = DATA / "programwatch"
 BTD = DATA / "bounty-targets-data"

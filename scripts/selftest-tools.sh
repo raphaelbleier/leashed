@@ -5,6 +5,7 @@ set -u
 here="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 export PYTHONDONTWRITEBYTECODE=1 LEASHED_DATA="$tmp/data"
+unset LEASHED_ROOT
 fails=0
 ok()  { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fails=$((fails+1)); }

@@ -18,7 +18,7 @@ per route and identity (hunt-high 1c). The tool never tests a route itself.
 import argparse, datetime as dt, glob, hashlib, json, os, pathlib, re, sys, time, urllib.parse, urllib.request
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(os.environ.get("LEASHED_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 CACHE = pathlib.Path(os.environ.get("LEASHED_LEGACY_CACHE", (LEASHED_DATA + "/legacy-routes")))
 PROXYLOG = pathlib.Path((LEASHED_DATA + "/proxylog"))
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) bb-legacy-routes", "Accept": "application/json"}

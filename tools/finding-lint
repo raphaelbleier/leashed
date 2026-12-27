@@ -26,7 +26,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dash_lib import evidence, fyaml, gate  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get("LEASHED_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def lint(fdir, gated=False):

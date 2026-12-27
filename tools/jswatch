@@ -25,7 +25,7 @@ import argparse, base64, datetime, glob, hashlib, json, os, re, shutil, subproce
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 from urllib.parse import urljoin, urlsplit
 
-ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+ROOT = os.environ.get("LEASHED_ROOT") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 DATA = LEASHED_DATA
 LOGDIR = f"{DATA}/proxylog"
 JSLUICE = os.environ.get("JSLUICE") or f"{DATA}/gopath/bin/jsluice"
