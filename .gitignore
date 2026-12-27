@@ -6,4 +6,5 @@ secrets/
 .env
 *.har
 loot/
+oob-tokens.json
 .claude-home/
