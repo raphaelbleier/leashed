@@ -1,6 +1,8 @@
 # Proxy chain for agent traffic. Start with `docker compose up -d`. Needs SOCKS_USER,
 # SOCKS_PASS, SOCKS_ADDR, SOCKS_PORT (your VPN provider's SOCKS5 account) and LEASHED_DATA
 # (default ./data) in the environment or an .env file.
+# Platform, infra and oob receiver hosts come from ${LEASHED_DATA}/enforcer/operator.yaml
+# (example: tools/enforcer/operator.example.yaml). The hooks read active-scope.yaml next to it.
 #
 #   browser / curl --> caido :8080 --(iptables redirect)--> enforcer :8082 --> tun0 --> your VPN SOCKS5
 #   toolbox / check --------------------------------------> enforcer :8081 -/
@@ -29,7 +31,8 @@ services:
         iptables-nft -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &&
         iptables-nft -A OUTPUT -o eth0 -m owner --uid-owner 0 -j ACCEPT &&
         iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 1500 -j ACCEPT &&
-        iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 996 -p tcp --dport 53 -j ACCEPT &&
+        iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 996 -p tcp -d 1.1.1.1 --dport 53 -j ACCEPT &&
+        iptables-nft -A OUTPUT -o tun0 -m owner --uid-owner 996 -p tcp -d 9.9.9.9 --dport 53 -j ACCEPT &&
         iptables-nft -A OUTPUT -j REJECT &&
         iptables-nft -t nat -A OUTPUT -p tcp -m owner --uid-owner 996 ! -d 127.0.0.0/8 ! --dport 53 -j REDIRECT --to-ports 8082
     sysctls: { net.ipv6.conf.all.disable_ipv6: 1 }   # no v6 path around the v4 firewall
@@ -44,15 +47,12 @@ services:
     network_mode: "service:egress"
     depends_on: [egress]
     user: "1500:1500"
-    entrypoint: ["mitmdump"]
+    # start.sh copies the addon, checks that it loads and then runs mitmdump with it.
+    entrypoint: ["sh", "/addon/start.sh"]
     command:
       - --mode=regular@8081
       - --mode=transparent@8082
       - --set=confdir=/data/mitm
-      - --set=connection_strategy=lazy
-      - '--set=ignore_hosts=(^|\.)caido\.io(:\d+)?$$'
-      - -s=/addon/enforcer.py
-      - --flow-detail=0
     environment: { HOME: /data }
     volumes:
       - ./tools/enforcer:/addon:ro
@@ -112,6 +112,9 @@ services:
       NODE_EXTRA_CA_CERTS: /ca/caido-ca.pem
       HOME: /home/pentester
     volumes:
-      - ./engagements:/bb/engagements
+      # read-only: the enforcer reads scope.yaml from here, so the toolbox must not write it.
+      # Write results to /bb/out (mkdir data/toolbox-out first, so it is owned by you).
+      - ./engagements:/bb/engagements:ro
+      - ${LEASHED_DATA:-./data}/toolbox-out:/bb/out
       - ${LEASHED_DATA:-./data}/ca:/ca:ro
     restart: unless-stopped

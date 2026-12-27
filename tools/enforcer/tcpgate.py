@@ -14,7 +14,9 @@ import struct
 import time
 from pathlib import Path
 
-from enforcer import load_active, ROOT, LOG_DIR
+from enforcer import LOG_DIR, ROOT
+from gates import guard_resolver
+from scope import listed_networks, load_active
 
 PORT = int(os.environ.get("TCPGATE_PORT", "1081"))
 
@@ -87,6 +89,7 @@ async def handle(cr, cw):
 
 async def main():
     srv = await asyncio.start_server(handle, "127.0.0.1", PORT)
+    guard_resolver(lambda: listed_networks(load_active(ROOT)))  # a tcp_target must not resolve to Caido or this gate
     async with srv:
         await srv.serve_forever()
 
