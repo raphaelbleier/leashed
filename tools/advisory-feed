@@ -11,6 +11,14 @@ Filters: --cwe (default 284,285,639,862,863; "any" disables), --ecosystem (repea
 YYYY-MM-DD on --field published|modified (default published), --severity low|moderate|high|critical
 (comma list; "high+" = high and above).
 
+Stack mode: --stack <stack.tsv> (rows: name, version, ecosystem|cpe, evidence-ref; tab separated) asks OSV
+(querybatch) for package rows and NVD (virtualMatchString) for cpe rows, takes advisory details from the local
+clone or api.osv.dev, and ranks by CISA KEV, EPSS (bulk file) and severity into <stack dir>/cve-triage.md.
+--cwe defaults to "any" there. A version match is a lead, never a finding; rows without a version are marked
+"version unconfirmed". Only package + version / cpe / advisory ids are sent, never evidence-refs or slugs.
+Answers are cached per UTC day in --cache-dir; --no-update uses the cache only, of any age. NVD_API_KEY is
+optional. Data: CISA KEV (CC0), EPSS by FIRST (first.org/epss), OSV/GHSA (CC BY 4.0), NVD (NIST).
+
 State: without --since a run reports only advisories newer than the last run (state file
 ${LEASHED_DATA:-./data}/src/advisory-feed.state.json, one timestamp per --field); --since overrides
 and leaves the state alone unless --save-state. --reset-state forgets it. First run without state
@@ -22,7 +30,8 @@ because a share of repo advisories never reach the database. Rows are marked "(r
 Traffic: git and gh talk only to github.com (not target traffic). --no-update skips the fetch. With
 --no-update and a missing clone the tool exits; nothing else touches the network.
 """
-import argparse, datetime as dt, json, os, pathlib, re, subprocess, sys
+import argparse, csv, datetime as dt, gzip, hashlib, io, json, os, pathlib, re, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -197,23 +206,234 @@ def render(rows, args, since):
             a["summary"], " ".join(a["fix_urls"]) or "-"]) + " |")
     return "\n".join(L) + "\n"
 
+# ---------- stack mode ----------
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+EPSS_URL = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
+OSV_BATCH = "https://api.osv.dev/v1/querybatch"
+OSV_VULN = "https://api.osv.dev/v1/vulns/"
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+ECOSYSTEMS = {e.lower(): e for e in ("npm", "PyPI", "Maven", "Go", "RubyGems", "Packagist", "NuGet", "crates.io", "Hex", "Pub")}
+ECOSYSTEMS["pip"] = "PyPI"
+SEV_SCORE = {"critical": 9.5, "high": 8.0, "moderate": 5.5, "medium": 5.5, "low": 2.0}
+
+
+def http(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data.encode() if data else None,
+                                 headers={"User-Agent": "advisory-feed", "Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+class Cache:
+    def __init__(self, path, offline):
+        self.dir, self.offline, self.nvd_last = pathlib.Path(path), offline, 0.0
+
+    def get(self, url, parse, data=None):
+        """Parsed answer, from today's cache file or the network. Only answers that parse are stored."""
+        f = self.dir / hashlib.sha256(f"{url}\n{data or ''}".encode()).hexdigest()
+        today = dt.datetime.now(dt.timezone.utc).date()
+        if f.exists() and (self.offline or dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc).date() == today):
+            return parse(f.read_bytes())
+        if self.offline:
+            sys.exit(f"advisory-feed: --no-update and no cached answer for {url}")
+        headers = {}
+        if url.startswith(NVD_URL):
+            key = os.environ.get("NVD_API_KEY")
+            headers = {"apiKey": key} if key else {}
+            time.sleep(max(0.0, self.nvd_last + (0.6 if key else 6.0) - time.monotonic()))
+        try:
+            raw = http(url, data, headers)
+            out = parse(raw)
+        except (OSError, ValueError, KeyError) as e:
+            sys.exit(f"advisory-feed: {url}: {e}")
+        if url.startswith(NVD_URL):
+            self.nvd_last = time.monotonic()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, f)
+        return out
+
+
+def parse_kev(raw):
+    d = json.loads(raw)
+    ids = {v["cveID"] for v in d["vulnerabilities"]}
+    if not ids:
+        raise ValueError("KEV catalog is empty")
+    return d.get("catalogVersion", "?"), ids
+
+
+def parse_epss(raw):
+    lines = gzip.decompress(raw).decode().splitlines()
+    scores = {r["cve"]: float(r["epss"]) for r in csv.DictReader(ln for ln in lines if not ln.startswith("#"))}
+    if not scores:
+        raise ValueError("EPSS file is empty")
+    return scores
+
+
+def read_stack(path):
+    rows = []
+    for line in pathlib.Path(path).read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, version, eco, ref = ([c.strip() for c in line.split("\t")] + [""] * 3)[:4]
+            rows.append({"name": name, "version": version, "eco": eco, "ref": ref})
+    if not rows:
+        sys.exit(f"advisory-feed: no rows in {path} (name<TAB>version<TAB>ecosystem|cpe<TAB>evidence-ref)")
+    return rows
+
+
+def osv_ids(cache, pkgs):
+    """-> list of advisory id lists, one per row (OSV does the version range matching)."""
+    found = [[] for _ in pkgs]
+    todo = []
+    for i, p in enumerate(pkgs):
+        q = {"package": {"name": p["name"], "ecosystem": ECOSYSTEMS[p["eco"].lower()]}}
+        if p["version"]:
+            q["version"] = p["version"]
+        todo.append((i, q))
+    while todo:
+        chunk, todo = todo[:1000], todo[1000:]
+        res = cache.get(OSV_BATCH, lambda raw: json.loads(raw)["results"], json.dumps({"queries": [q for _, q in chunk]}))
+        for (i, q), r in zip(chunk, res):
+            found[i] += [v["id"] for v in r.get("vulns") or []]
+            if r.get("next_page_token"):
+                todo.append((i, {**q, "page_token": r["next_page_token"]}))
+    return found
+
+
+def package_rows(cache, pkgs):
+    found = osv_ids(cache, pkgs)
+    wanted = {i for ids in found for i in ids}
+    base = SRC / SPARSE
+    local = {p.stem: p for p in base.rglob("GHSA-*.json") if p.stem in wanted} if wanted and base.is_dir() else {}
+
+    def record(vid):
+        if vid in local:
+            return json.loads(local[vid].read_text())
+        return cache.get(OSV_VULN + urllib.parse.quote(vid, safe=""), json.loads)
+
+    out = []
+    for p, ids in zip(pkgs, found):
+        kept = []  # (names, cves, hit)
+        for vid in sorted(ids, key=lambda v: (not v.startswith("GHSA-"), v)):  # GHSA wins over its aliases
+            adv = record(vid)
+            names = {vid, *adv.get("aliases", [])}
+            cves = {x for x in names if x.startswith("CVE-")}
+            # merged only when one of the two adds no CVE: a partly shared one stays a lead of its own
+            if adv.get("withdrawn") or any(names & nm and cves <= cv for nm, cv, _ in kept):
+                continue
+            kept = [k for k in kept if not (names & k[0] and k[1] <= cves)]
+            mine = [a for a in adv.get("affected", []) if (a.get("package") or {}).get("name", "").lower() == p["name"].lower()]
+            n = normalize({**adv, "affected": mine})
+            kept.append((names, cves, {"id": vid, "cves": sorted(cves), "sev": n["severity"],
+                                       "score": SEV_SCORE.get(n["severity"], 0.0), "cwes": n["cwes"], "fixed": n["fixed"],
+                                       "summary": n["summary"], "source": "OSV", "row": p}))
+        out += [h for _, _, h in kept]
+    return out
+
+
+def product_rows(cache, p):
+    cpe = p["eco"].split(":")
+    if p["version"] and (len(cpe) <= 5 or cpe[5] in ("", "*")):
+        cpe = (cpe + ["*"] * 6)[:5] + [p["version"]]
+    out, start = [], 0
+    while True:
+        url = NVD_URL + "?" + urllib.parse.urlencode({"virtualMatchString": ":".join(cpe), "startIndex": start})
+        d = cache.get(url, json.loads)
+        page = d.get("vulnerabilities") or []
+        for v in page:
+            c = v["cve"]
+            if c.get("vulnStatus") == "Rejected":
+                continue
+            metrics = c.get("metrics") or {}
+            m = next((metrics[k][0] for k in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2") if metrics.get(k)), {})
+            score = (m.get("cvssData") or {}).get("baseScore", 0.0)
+            sev = ((m.get("cvssData") or {}).get("baseSeverity") or m.get("baseSeverity") or "?").lower()
+            out.append({"id": c["id"], "cves": [c["id"]], "sev": sev, "score": score,
+                        "cwes": [d_["value"] for w in c.get("weaknesses", []) for d_ in w.get("description", [])],
+                        "fixed": "-", "source": "NVD", "row": p,
+                        "summary": next((x["value"] for x in c.get("descriptions", []) if x.get("lang") == "en"), "")[:200]})
+        start += len(page)
+        if not page or start >= d.get("totalResults", 0):
+            return out
+
+
+def stack_mode(args, cwes):
+    cache = Cache(args.cache_dir, args.no_update)
+    rows = read_stack(args.stack)
+    pkgs = [r for r in rows if r["eco"].lower() in ECOSYSTEMS]
+    prods = [r for r in rows if r["eco"].startswith("cpe:")]
+    skipped = [r for r in rows if r not in pkgs and r not in prods]
+    kev_version, kev = cache.get(KEV_URL, parse_kev)
+    epss = cache.get(EPSS_URL, parse_epss)
+    hits = package_rows(cache, pkgs) if pkgs else []
+    for p in prods:
+        hits += product_rows(cache, p)
+    for h in hits:
+        h["kev"] = any(c in kev for c in h["cves"])
+        h["epss"] = max((epss[c] for c in h["cves"] if c in epss), default=None)
+    if cwes:
+        hits = [h for h in hits if set(h["cwes"]) & cwes]
+    # a critical without an EPSS score ranks level with the highest-scored low one, so no low passes it
+    floor = max((h["epss"] for h in hits if h["sev"] == "low" and h["epss"] is not None), default=-1)
+
+    def rank(h):
+        epss = h["epss"] if h["epss"] is not None else floor if h["sev"] == "critical" else -1
+        return h["kev"], epss, h["score"]
+
+    hits.sort(key=rank, reverse=True)
+
+    L = [f"# CVE triage ({dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC)", "",
+         "A version match is a lead, never a finding. Proof is one manual request with a negative control.",
+         f"Stack rows: {len(rows)} ({len(pkgs)} package, {len(prods)} product). Leads: {len(hits)}. "
+         f"KEV {kev_version} ({len(kev)} entries), EPSS {len(epss)} scores."]
+    if prods:
+        L.append("Product rows come from NVD only; NVD enrichment is incomplete, so absence of a row means little.")
+    if skipped:
+        L.append("Not queried (no known ecosystem or cpe): " + ", ".join(cell(r["name"]) for r in skipped))
+    L += ["", "| KEV | EPSS | Severity | Advisory | Package | Version | Status | Fixed | Source | Evidence | Summary |",
+          "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for h in hits:
+        p = h["row"]
+        L.append("| " + " | ".join(cell(x) for x in (
+            "yes" if h["kev"] else "-", "-" if h["epss"] is None else f"{h['epss']:.3f}", h["sev"],
+            " ".join([h["id"]] + [c for c in h["cves"] if c != h["id"]]), p["name"], p["version"] or "?",
+            "lead" if p["version"] else "lead, version unconfirmed", h["fixed"], h["source"], p["ref"] or "-", h["summary"])) + " |")
+    text = "\n".join(L) + "\n"
+    out = args.out or str(pathlib.Path(args.stack).with_name("cve-triage.md"))
+    if args.json:
+        text = json.dumps(hits, indent=1) + "\n"
+    if out == "-" or (args.json and not out.endswith(".json")):
+        sys.stdout.write(text)
+    else:
+        pathlib.Path(out).write_text(text)
+        print(f"{len(hits)} leads for {len(rows)} stack rows -> {out}")
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--cwe", default=DEFAULT_CWE, help="comma list of CWE numbers, or 'any' (default %(default)s)")
+    ap.add_argument("--cwe", help=f"comma list of CWE numbers, or 'any' (default {DEFAULT_CWE}; any with --stack)")
+    ap.add_argument("--stack", help="stack.tsv: rank known advisories for these versions (KEV, EPSS) instead of the feed")
+    ap.add_argument("--cache-dir", default=os.environ.get("LEASHED_ADVISORY_CACHE", LEASHED_DATA + "/cache/advisory"),
+                    help="--stack: daily answer cache (default %(default)s)")
     ap.add_argument("--ecosystem", action="append", help="e.g. npm, pip, Maven, Go, RubyGems, Packagist (repeatable)")
     ap.add_argument("--repo", action="append", help="owner/repo substring (repeatable)")
     ap.add_argument("--package", help="package name substring")
     ap.add_argument("--since", help="YYYY-MM-DD; overrides state")
     ap.add_argument("--field", choices=["published", "modified"], default="published")
     ap.add_argument("--severity", help="low|moderate|high|critical, comma list, 'high+' = high and above")
-    ap.add_argument("--out", default=str(ROOT / "notes/advisory-feed.md"), help="markdown output ('-' = stdout)")
+    ap.add_argument("--out", help="markdown output ('-' = stdout; default notes/advisory-feed.md, with --stack cve-triage.md next to it)")
     ap.add_argument("--json", action="store_true", help="JSON to stdout (or --out when it ends in .json)")
     ap.add_argument("--no-update", action="store_true", help="skip git fetch")
     ap.add_argument("--repo-advisories", action="append", metavar="OWNER/REPO", help="also query gh api security-advisories")
     ap.add_argument("--save-state", action="store_true", help="store run time even with --since")
     ap.add_argument("--reset-state", action="store_true")
     args = ap.parse_args()
+    args.cwe = args.cwe or ("any" if args.stack else DEFAULT_CWE)
+    cwes = None if args.cwe == "any" else {f"CWE-{c.strip().removeprefix('CWE-')}" for c in args.cwe.split(",") if c.strip()}
+    if args.stack:
+        return stack_mode(args, cwes)
+    args.out = args.out or str(ROOT / "notes/advisory-feed.md")
 
     if not args.no_update:
         update()
@@ -228,7 +448,6 @@ def main():
         since = dt.datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
     else:
         since = parse_ts(state.get(args.field)) or now - dt.timedelta(days=30)
-    cwes = None if args.cwe == "any" else {f"CWE-{c.strip().removeprefix('CWE-')}" for c in args.cwe.split(",") if c.strip()}
     sevs = sev_filter(args.severity)
 
     items = {a["id"]: a for a in load_db()}
