@@ -5,15 +5,24 @@ sources: github, hackerone_public, portswigger_research, flatt_security
 report_count: 10
 ---
 
-> Adapted from `hunt-race-condition` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-race-condition` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## Local rules (read first)
 
-- Our enforcer serialises bursts at 1 rps per engagement, so parallel races cannot land
-  through the chain. A race test needs the user to lift that for a program whose policy
-  allows race testing; until then this skill is reference text.
+- The enforcer paces every engagement, so parallel requests only land with the `race_burst`
+  capability in `scope.yaml` (quoted policy sentence and source URL; docs/operating-rules.md).
+  Without it this skill is reference text.
+- With it: at most 20 requests per burst, only to the hosts the capability names, then the
+  cooldown. Larger numbers below describe other people's research and are not to be run.
+- Every request of a burst carries `X-BB-Race: <id>;n=<N>` with the same id and N equal to the number of requests
+  sent, all within 2 seconds. Without the header the enforcer paces the requests one by one and a real race looks
+  absent. The enforcer strips the header, so the target never sees it. After a burst the engagement waits at least
+  60 seconds; each repeat is a new burst with a new id.
+- The enforcer releases all members together, but not in one packet. In local tests 20 members reached the origin
+  within 16 ms over plain HTTP and 209 ms over TLS. A clean result is no proof for a narrower window: log it as
+  `needs_follow_up` with that reason.
 - Never use a race to guess (PIN/OTP/code brute force inside a rate-limit window). The
-  single-packet "N > 30" material below is background on how others did it, not a method.
+  single-packet material on larger bursts below is background on how others did it, not a method.
 - Own accounts and own objects only; restore state afterwards.
 
 ## Firing a race — two primitives (tooling-agnostic)
@@ -111,7 +120,7 @@ await useVoucher(); await deductBalance();
    - `curl` with `&` backgrounding
    - Python `threading` or `asyncio` with pre-built connections
 
-5. **Execute the race** — Send 10–50 identical requests simultaneously. Key technique: **pre-connect and buffer all requests, release the final byte of all simultaneously** (single-packet attack when HTTP/2 is available).
+5. **Execute the race** — Send at most 20 identical requests simultaneously, each with the `X-BB-Race` header. Key technique: **pre-connect and buffer all requests, release the final byte of all simultaneously** (single-packet attack when HTTP/2 is available).
 
 6. **Analyze responses** — Look for:
    - Multiple `200 OK` where only one should succeed
@@ -133,7 +142,7 @@ await useVoucher(); await deductBalance();
 
 ### Turbo Intruder — Basic Parallel Race
 ```python
-# turbo_intruder_race.py
+# turbo_intruder_race.py - the base request needs the header X-BB-Race: race1;n=20
 def queueRequests(target, wordlists):
     engine = RequestEngine(endpoint=target.endpoint,
                            concurrentConnections=1,
@@ -153,6 +162,7 @@ def handleResponse(req, interesting):
 for i in $(seq 1 15); do
   curl -s -o /dev/null -w "%{http_code}\n" \
     -X POST "https://target.com/api/vote" \
+    -H "X-BB-Race: vote1;n=15" \
     -H "Cookie: session=YOUR_SESSION" \
     -H "Content-Type: application/json" \
     -d '{"report_id": "12345", "vote": "up"}' &
@@ -169,12 +179,13 @@ async def race_request(session, url, payload, headers):
         return await r.text()
 
 async def main():
+    n = 20
     url = "https://target.com/redeem"
     payload = {"code": "GIFT50"}
-    headers = {"Cookie": "session=XXXXX"}
+    headers = {"Cookie": "session=XXXXX", "X-BB-Race": f"redeem1;n={n}"}  # one id per burst
     
     async with aiohttp.ClientSession() as session:
-        tasks = [race_request(session, url, payload, headers) for _ in range(20)]
+        tasks = [race_request(session, url, payload, headers) for _ in range(n)]
         results = await asyncio.gather(*tasks)
     
     for r in results:
@@ -392,7 +403,7 @@ The Turbo Intruder `engine=Engine.BURP2` implementation guarantees single-packet
 Two variants depending on what protocol the target speaks:
 
 - **h2.0 single-frame** (the standard Kettle attack): pure HTTP/2 end-to-end. N requests in one TLS record. Works against any modern HTTPS-fronted target where the front-end advertises `h2` in ALPN. **Default approach.**
-- **h2.cl multi-frame**: front-end speaks HTTP/2 to the client, downgrades to HTTP/1.1 to the back-end. Smuggling-adjacent — you craft an HTTP/2 request whose `Content-Length` confuses the front-end into emitting two HTTP/1.1 requests to the back-end on the same connection. Pairs with HTTP request smuggling (see `hunt-http-smuggling`). Useful when single-packet HTTP/2 is filtered at the front-end but the back-end is reachable in HTTP/1.1.
+- **h2.cl multi-frame**: front-end speaks HTTP/2 to the client, downgrades to HTTP/1.1 to the back-end. Smuggling-adjacent — you craft an HTTP/2 request whose `Content-Length` confuses the front-end into emitting two HTTP/1.1 requests to the back-end on the same connection. Not run here: a desync can hit other users.
 
 Detect h2.0 viability via `curl -sI --http2 https://target.com | grep -i HTTP/2`. If the server doesn't speak h2, single-packet is not directly applicable — fall back to "parallel-pipelining" over HTTP/1.1 (much wider race window; usually loses the race against modern backends, but still useful for naive ones).
 
@@ -406,15 +417,15 @@ Before firing the attack, estimate the race window. This determines whether you 
 4. If `T_par1 ≈ T_par2 ≈ T_single`, the server handles both in parallel — race window is `min(T_par1, T_par2)`, single-packet helps a lot.
 5. If `T_par2 ≈ T_par1 + T_single`, the server serialises — race window is whatever happens between sequential workers; single-packet helps less but still wins over TCP jitter.
 6. For PIN / OTP / coupon-redemption endpoints, expect `T_single` to be 10–100 ms (DB query latency). The race window inside the server is typically < 1 ms (the gap between `SELECT` and `UPDATE` on the same row).
-7. **N rule of thumb:** start with `N = 30` concurrent requests for single-packet h2. Increase to 100+ if the target's `T_single` is < 10 ms (very fast endpoint = larger pre-buffer needed to overflow the worker pool). Up to **10,000** with Flatt's first-sequence-sync extension (see below).
+7. **N:** start with 2 to 5 concurrent requests and go up only if the window is real, never above 20 per burst.
 
 ### Single-connection-multi-stream vs Multi-connection-single-stream
 
 A decision tree for picking the right shape:
 
-- **Single connection, N streams** (default Kettle / Turbo Intruder BURP2 engine): N concurrent HTTP/2 streams on one TCP connection. **Use when:** target speaks HTTP/2; request body fits in MTU (~1400 bytes after TLS overhead); you need N ≤ ~30.
+- **Single connection, N streams** (default Kettle / Turbo Intruder BURP2 engine): N concurrent HTTP/2 streams on one TCP connection. **Use when:** target speaks HTTP/2; request body fits in MTU (~1400 bytes after TLS overhead); you need at most 20.
 - **Multiple connections, one stream each** (older parallel HTTP/1.1): N TCP connections, one request per connection. **Use when:** target doesn't speak HTTP/2 OR the request body is large (> MTU). Race window widens significantly (5–50 ms TCP-handshake spread) — only viable on slow servers.
-- **Multiple connections, multiple streams** (Flatt's first-sequence-sync, 2024): N TCP connections each carrying M streams. Total = N×M requests. Uses synchronized TCP first-sequence numbers across multiple connections to land all packets at the server in the same processing window. Background only (Flatt demonstrated 10,000 requests in 166 ms). Not usable here: it needs N > 30 and is aimed at guessing secrets, which is brute force; our enforcer serialises at the scope rate anyway.
+- **Multiple connections, multiple streams** (Flatt's first-sequence-sync, 2024): N TCP connections each carrying M streams. Total = N×M requests. Uses synchronized TCP first-sequence numbers across multiple connections to land all packets at the server in the same processing window. Background only (Flatt demonstrated 10,000 requests in 166 ms). Not usable here: it needs far more requests than our cap and is aimed at guessing secrets, which is brute force; our enforcer serialises at the scope rate anyway.
 
 ### Turbo Intruder `Engine.BURP2` template — explained
 
@@ -424,18 +435,18 @@ def queueRequests(target, wordlists):
     engine = RequestEngine(
         endpoint=target.endpoint,
         concurrentConnections=1,          # 2. One TCP connection, multiplexing all streams.
-        requestsPerConnection=100,        # 3. Up to 100 concurrent H2 streams. >30 needs Flatt-extension.
+        requestsPerConnection=20,         # 3. Our cap: 20 per burst.
         engine=Engine.BURP2,              # 4. THE critical line — selects the single-packet engine.
         pipeline=False,                   # 5. Pipelining is for HTTP/1.1; irrelevant on H2.
     )
 
-    # 6. Build N requests. Each is identical here — racing the same endpoint.
+    # 6. Build N requests; the base request carries X-BB-Race: race1;n=20. Each is identical here — racing the same endpoint.
     #    (Varying the body to guess PINs is brute force: never under our rules.)
-    for i in range(30):
+    for i in range(20):
         engine.queue(target.req)
 
     # 7. openGate(...).complete(...) is the API call that performs last-byte-sync:
-    #    - Buffer all 30 requests up to "last byte not sent"
+    #    - Buffer all 20 requests up to "last byte not sent"
     #    - Release all final bytes in a single TCP write
     #    - openGate returns immediately; complete waits for all responses.
     engine.openGate("race1")
@@ -444,32 +455,24 @@ def queueRequests(target, wordlists):
 
 The `Engine.BURP2` import does the heavy lifting. Behind the scenes:
 - Each `engine.queue(req)` adds a HEADERS frame to the connection's send buffer but withholds the last DATA frame byte.
-- `openGate("race1")` blocks until all 30 are buffered, then issues a single `socket.send(...)` containing 30 × 1-byte DATA frames with END_STREAM. All 30 cross the wire in one IP packet (assuming < MTU).
+- `openGate("race1")` blocks until all 20 are buffered, then issues a single `socket.send(...)` containing 20 × 1-byte DATA frames with END_STREAM. All 20 cross the wire in one IP packet (assuming < MTU).
 - `complete(timeout=10)` collects responses and times.
 
 Inspect each response object: `req.code`, `req.length`, `req.time`. The race is "won" when at least 2 requests return a success that should logically have been mutually exclusive (e.g., both coupon-applies succeed when the redemption limit was 1).
 
-### Flatt's first-sequence-sync extension (when N > 30 is needed)
+### Larger bursts (background only)
 
-Kettle's original single-packet caps at roughly N=30 due to MTU + TLS record limits. Flatt Security's RyotaK published the extension in August 2024:
-
-- Take advantage of IP fragmentation: a single "logical" packet at the IP layer can be split across multiple physical IP fragments.
-- Force synchronized TCP SEQ numbers across multiple connections by completing the TLS handshakes in lockstep and aligning the SYN/SYN-ACK timing.
-- Result: 10,000 concurrent requests delivered to the server in 166 ms, all landing inside a rate-limit window that the server thought was atomic.
-
-Published use case: brute-forcing 6-digit PINs inside a 5-attempts-per-window cap. Background only: under our rules this is brute force and is never run. A rate-limit window that counts concurrent attempts once is reported from a 2-request proof on our own account, with the computed guess space.
-
-Implementation: [flatt.tech/research/posts/beyond-the-limit-...](https://flatt.tech/research/posts/beyond-the-limit-expanding-single-packet-race-condition-with-first-sequence-sync/) includes a working PoC.
+Flatt Security's first-sequence-sync extension (RyotaK, August 2024) delivered 10,000 requests in 166 ms by splitting one packet into IP fragments. The published use was guessing 6-digit PINs inside an attempt limit, which is brute force and is never run here. A rate-limit window that counts concurrent attempts once is reported from a 2-request proof on our own account, with the computed guess space. Write-up: https://flatt.tech/research/posts/beyond-the-limit-expanding-single-packet-race-condition-with-first-sequence-sync/
 
 ### Operator playbook (when to reach for what)
 
 | Scenario | Tool / variant |
 |---|---|
-| Modern HTTPS target, ALPN advertises `h2`, body < 1400 bytes, need N ≤ 30 | Turbo Intruder `Engine.BURP2` single-packet — **default** |
+| Modern HTTPS target, ALPN advertises `h2`, body < 1400 bytes, need at most 20 | Turbo Intruder `Engine.BURP2` single-packet — **default** |
 | Same as above but body > MTU | Multi-connection HTTP/2; widen window estimate by ~5 ms |
 | Target speaks HTTP/1.1 only (no h2 ALPN) | `curl --next` parallel pipeline; race window is wide; only viable on slow servers |
-| Need N > 30 (PIN brute-force, OTP exhaustion within rate-limit window) | Not allowed (brute force). Report the window gap from a 2-request proof instead |
-| Front-end h2, back-end h1 (CDN+origin) | h2.cl smuggling variant — pairs with `hunt-http-smuggling` |
+| Need more than 20 (PIN brute-force, OTP exhaustion within rate-limit window) | Not allowed (brute force). Report the window gap from a 2-request proof instead |
+| Front-end h2, back-end h1 (CDN+origin) | h2.cl smuggling variant: not run here (other users at risk) |
 | Quick reproducibility test on a single endpoint | `curl --next --next --next --next` (4-shot parallel HTTP/1.1) — wide window but no setup |
 
 ### Anti-patterns
@@ -480,7 +483,6 @@ Implementation: [flatt.tech/research/posts/beyond-the-limit-...](https://flatt.t
 
 ### Cross-references
 
-- `hunt-http-smuggling` — h2.cl multi-frame variant
 - `hunt-mfa-bypass` — OTP rate-limit window single-packet bypass (Flatt PIN-bruteforce class)
 - `hunt-business-logic` — coupon / wallet / promo state-machine races where single-packet is the enabling primitive
 - Disclosed Report Citations above — citations #4, #11, #12 are the canonical single-packet exemplars (GitLab/Devise CVE-2022-4037, Flatt 10k-req PIN brute-force, nopCommerce CVE-2024-58248)
@@ -493,5 +495,4 @@ Implementation: [flatt.tech/research/posts/beyond-the-limit-...](https://flatt.t
 - **`hunt-mfa-bypass`** — OTP-expiry windows and replay protection are classic race targets. Chain primitive: race + MFA-validate endpoint → bypass OTP expiry by submitting N concurrent validations within the validity window.
 - **`hunt-ato`** — Race conditions on password reset, email change, and account creation enable persistent ATO. Chain primitive: race on email-change endpoint + atomic-update missing → swap victim email + read reset token before user notice.
 - **`hunt-api-misconfig`** — Wallet/balance/credit endpoints without atomic UPDATE are double-spend candidates. Chain primitive: race + atomic-update missing → double-spend balance → withdraw N× user balance.
-- **`security-arsenal`** — Load the Turbo Intruder single-packet template, h2.cl smuggling for atomic submit, and `curl --next` parallel multi-request patterns.
 - **`triage-validation`** — Apply the Statistical-Sampling gate: a single anomalous response is noise; require 1 successful + N duplicate / over-quota / stale-state demonstrations with response screenshots before reporting.

@@ -1,11 +1,11 @@
 ---
 name: hunt-ssrf
-description: Hunting skill for ssrf vulnerabilities. Built from 15 public bug bounty reports including AWS metadata SSRF (HackerOne $25k Analytics PDF, Shopify Exchange $25k, Capital One 106M-record breach, Dropbox/HelloSign $4,913), GCP metadata SSRF (Snapchat $4k), Azure IMDS SSRF (Azure DevOps $15k chain, ChatGPT Custom Actions MSRC), DNS rebinding SSRF (Concrete CMS, GitLab UrlBlocker), gopher-protocol-to-Redis-RCE (Yahoo Mail $15k), link-preview SSRF (Reddit Matrix $6k), and headless-browser PDF-generator SSRF chains. Use when hunting SSRF on any target — blind cases need in-band proof (in-app reflection, own inbox/PDF, a controlled differential); never OOB callback services.
+description: Hunting skill for ssrf vulnerabilities. Built from 15 public bug bounty reports including AWS metadata SSRF (HackerOne $25k Analytics PDF, Shopify Exchange $25k, Capital One 106M-record breach, Dropbox/HelloSign $4,913), GCP metadata SSRF (Snapchat $4k), Azure IMDS SSRF (Azure DevOps $15k chain, ChatGPT Custom Actions MSRC), DNS rebinding SSRF (Concrete CMS, GitLab UrlBlocker), gopher-protocol-to-Redis-RCE (Yahoo Mail $15k), link-preview SSRF (Reddit Matrix $6k), and headless-browser PDF-generator SSRF chains. Use when hunting SSRF on any target — blind cases need in-band proof (in-app reflection, own inbox/PDF, a controlled differential); never third-party OOB services (our own receiver only with a valid oob capability).
 sources: github, hackerone_public, portswigger_research, binarysecurity_research
 report_count: 34
 ---
 
-> Adapted from `hunt-ssrf` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-ssrf` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## Crown Jewel Targets
 
@@ -24,7 +24,7 @@ Payouts are highest when SSRF reaches: cloud credentials → account takeover, i
 
 ## In-Band-Or-It-Didn't-Happen Gate (Read First)
 
-**Our rules forbid OOB callback services** (Collaborator, interactsh, canarytokens, webhook.site, any listener or DNS receiver). An SSRF claim needs in-band proof: the fetched content or a fetch-caused effect, visible through the app itself or our own inbox.
+**Our rules forbid third-party OOB services** (Collaborator, interactsh, canarytokens, webhook.site, any foreign listener or DNS receiver). The one out-of-band channel is our own receiver (`tools/oob`, docs/oob.md), and only when the engagement's `oob` capability is valid. An SSRF claim needs the fetched content or a fetch-caused effect, visible through the app itself, our own inbox or, with that capability, the marker of our own receiver in the target's response. A hit in the receiver log alone shows a fetch, not what the attacker gains.
 
 In-band channels, best first: the response body (preview, import result, "test connection" output), a stored artefact (webhook delivery log, imported file, rendered PDF/image/thumbnail we download), a mail to our own inbox containing fetched content, an own in-scope object we control and can read logs of (only where `scope.yaml` lists it), then a controlled differential (below).
 
@@ -168,7 +168,7 @@ X-Cache headers revealing internal hostnames
 
 1. **Map all URL-input parameters** across the target: spider JS files for fetch calls, check all API docs, look for file-import, link-preview, webhook, image-proxy, and redirect features.
 
-2. **Identify the in-band channel** (see the gate above). No OOB detection server: our rules forbid Collaborator, interactsh and canarytokens.
+2. **Identify the in-band channel** (see the gate above). No third-party detection server (Collaborator, interactsh, canarytokens); our own receiver (`tools/oob`, docs/oob.md), and only when the engagement's `oob` capability is valid.
 
 3. **Send a legitimate in-scope URL first** (positive control) and confirm its content or fetch status shows up in the channel:
    ```
@@ -192,6 +192,8 @@ X-Cache headers revealing internal hostnames
    ```
 
 6. **Check for redirect-based SSRF** — COND: only through an open redirect on an in-scope host, or an own host that `scope.yaml` allows; never a third-party redirector. If the endpoint validates the initial URL but follows 30x redirects, point that redirect at internal addresses. Kubernetes report (Report 3) was specifically triggered by hijacked API servers returning 30x responses.
+
+6b. **Redirect loop with rising status codes** (precondition: an SSRF that follows redirects but returns only a parse error, and a redirect host that `scope.yaml` allows or the engagement's `oob` capability provides it). Chain about ten hops with codes 301 to 310 that end on a harmless page of our own. Proof: that page's body appears in the error; control: a single 302 to the same page shows nothing. Only then the program's permitted internal proof. Stop after one successful chain. Needs oob unless an in-scope redirector exists; the loop is about ten requests from the target, not from us. Not lab-tested. Source: https://slcyber.io/research-center/novel-ssrf-technique-involving-http-redirect-loops/
 
 7. **Test JavaScript-execution contexts** (headless browsers, PDF renderers):
    - Inject `<script>` tags that make `XMLHttpRequest` or `fetch()` calls to internal services
@@ -292,7 +294,7 @@ fetch('http://metadata.google.internal/computeMetadata/v1/project/project-id', {
   document.body.innerText = 'BBM-SSRF ' + d   // read it from our own PDF/screenshot
 })
 
-// No DNS/HTTP exfil to callback domains (our rules forbid OOB services).
+// No DNS/HTTP exfil to callback domains (our rules forbid third-party OOB services).
 // If the render shows nothing, record the sink as gadget `ssrf-blind`.
 ```
 
@@ -496,8 +498,5 @@ The following real, verified bug-bounty / coordinated-disclosure cases extend th
 ## Related Skills & Chains
 
 - **`cloud-iam-deep`** — SSRF is the canonical entry to cloud metadata service. Chain primitive: SSRF → IMDSv1 token theft → `cloud-iam-deep` privilege escalation reaches `iam:CreateUser` / `sts:AssumeRole` on cross-account roles.
-- **`hunt-llm-ai`** — LLMs with fetch_url tools become SSRF proxies bypassing network egress controls. Chain primitive: LLM tool-use (fetch_url) + SSRF → attacker URL exfils chat history and IMDS token from the LLM container.
-- **`hunt-rce`** — Internal Redis/Memcached are unauthenticated by default and reachable via gopher://. Chain primitive: SSRF + Gopher → internal Redis `CONFIG SET dir` + RCE via cron / SSH authorized_keys write.
-- **`hunt-cloud-misconfig`** — Internal-only buckets/APIs become reachable through SSRF egress. Chain primitive: SSRF + DNS rebinding → SSRF-protected-endpoint bypass → internal /admin or private S3 bucket read.
-- **`security-arsenal`** — Load the SSRF IP Bypass Table (11 techniques: decimal IP, IPv6 mapped, octal, suffix dot, DNS rebinding, redirect chain, etc.) before testing filters.
-- **`triage-validation`** — Apply the In-Band-Or-It-Didn't-Happen gate: every blind SSRF claim needs in-band content or a repeatable address-tied differential with a negative control before report submission. No OOB services.
+- **`hunt-injection`** — Internal Redis/Memcached are unauthenticated by default and reachable via gopher://. Chain primitive: SSRF + Gopher → internal Redis `CONFIG SET dir` + RCE via cron / SSH authorized_keys write.
+- **`triage-validation`** — Apply the In-Band-Or-It-Didn't-Happen gate: every blind SSRF claim needs in-band content or a repeatable address-tied differential with a negative control before report submission. No third-party OOB services.

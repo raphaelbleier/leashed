@@ -5,7 +5,7 @@ sources: hackerone_public, cve_database, nist_800_63b, public_research
 report_count: 5
 ---
 
-> Adapted from `hunt-mfa-bypass` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-mfa-bypass` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## Autonomous Testing Priority
 
@@ -85,14 +85,14 @@ async def verify(session, otp):
 
 async def race():
     cookies = {"session": "YOUR_SESSION"}
-    async with aiohttp.ClientSession(cookies=cookies) as s:
-        # Fire ~30 concurrent submissions of the SAME OTP to hit the TOCTOU
+    async with aiohttp.ClientSession(cookies=cookies, headers={"X-BB-Race": "mfa1;n=20"}) as s:
+        # Fire at most 20 concurrent submissions (race_burst only) of the SAME OTP to hit the TOCTOU
         # window before the server marks it used. Two requests are NOT enough —
         # they almost always resolve sequentially as "already-used" (false negative).
-        # Best done as a single-packet / 20+ HTTP-2-stream attack.
-        # NOTE: our enforcer serialises bursts at 1 rps, so this cannot run unless the
-        # user lifts the limit for a program that allows races.
-        results = await asyncio.gather(*[verify(s, "123456") for _ in range(30)])
+        # Best done as a single-packet / HTTP/2 single-packet attack (up to 20 streams).
+        # NOTE: needs the race_burst capability in scope.yaml and the X-BB-Race header (n = number
+        # of requests); without either the enforcer paces or refuses them and this cannot land.
+        results = await asyncio.gather(*[verify(s, "123456") for _ in range(20)])
         # Race confirmed if >1 success (or 1 success among many "already-used").
         for status, body in results:
             print(status, body)
@@ -144,7 +144,6 @@ OTP reuse = persistent session hijack = High
 - **`hunt-ato`** — MFA bypass is a primitive; ATO is the destination. Chain primitive: cookie theft (via XSS or session-fixation) + no MFA step-up on password-change endpoint = persistent ATO without ever facing the OTP challenge → password rotated, attacker locks victim out.
 - **`hunt-race-condition`** — Pattern 5 (OTP race) lives in race-condition territory; load both skills together. Chain primitive: our own valid OTP submitted twice in parallel before the server marks it used → 2 successes = race window confirmed (note: the enforcer serialises requests at the scope rate, so parallel bursts are not testable in this setup; record as a hypothesis only).
 - **`hunt-auth-bypass`** — MFA-step-skip is auth-flow bypass at the workflow layer. Chain primitive: pre-MFA cookie issued after password step + direct navigation to `/dashboard` skipping `/mfa` route + server only middleware-gates `/mfa` not `/dashboard` = full post-auth access from password-only state → MFA never enforced because the route gate was misplaced.
-- **`hunt-misc`** — Recovery-code dump via `/api/me` is a misc-class info disclosure that becomes Critical when chained. Chain primitive: `/api/me` returns full user object including `backup_codes` array (plaintext, never rotated) → attacker with any read-IDOR or XSS exfils backup codes → uses one backup code → MFA satisfied → ATO without OTP knowledge.
 - **`hunt-jwt-crypto`** — when the "MFA satisfied" claim lives in a JWT claim that can be forged. (No OTP wordlists, rate-limit evasion or IP rotation: docs/operating-rules.md forbids them.)
 - **`triage-validation`** — Run the Pre-Severity Gate before claiming Critical on an MFA bypass that only works when the attacker already has the password. Standalone MFA bypass is High; chained-with-password-oracle is Critical; chained-with-cookie-theft-only is Critical. The chain question separates the two.
 

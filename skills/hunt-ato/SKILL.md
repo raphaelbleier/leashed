@@ -5,7 +5,7 @@ sources: hackerone_public, public_research
 report_count: 7
 ---
 
-> Adapted from `hunt-ato` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-ato` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## 13. ATO — ACCOUNT TAKEOVER TAXONOMY
 > 9 distinct paths. ATO is a destination class, not a single bug — each path below is a primitive that becomes Critical only when you demonstrate takeover of a SECOND account (test account B) you do not control, from attacker A's session/IP/device. A path that only locks you out of your own account, or only works when you already hold the victim's password AND session, is not a standalone ATO.
@@ -22,7 +22,7 @@ X-Forwarded-Server: attacker.com
 
 email=victimB@company.com
 ```
-The reset mailer builds the link from the request Host header → link points to `attacker.com/reset?token=XXXX`. **Confirmation without OOB (our rules forbid Collaborator/interactsh):** set the header to a unique `.invalid` marker host, trigger the reset for our own victim account B, and read B's real reset email: if the link points at the marker host with the token, that is the proof (see hunt-identity-tenancy B12).
+The reset mailer builds the link from the request Host header → link points to `attacker.com/reset?token=XXXX`. **Confirmation without OOB (no third-party services such as Collaborator or interactsh):** set the header to a unique `.invalid` marker host, trigger the reset for our own victim account B, and read B's real reset email: if the link points at the marker host with the token, that is the proof (see hunt-identity-tenancy B12).
 **False-positive killer:** many apps put `attacker.com` in the email but the actual link domain is server-pinned — read the email, do not infer from the reflected header.
 
 ### Path 2: Reset Token in Referer / Open-Redirect Leak
@@ -32,7 +32,7 @@ GET /reset-password?token=ABC123
 → browser sends  Referer: https://target.com/reset-password?token=ABC123
 → token exfiltrated to every off-origin host the page calls
 ```
-Also test reset pages that 302 to an open redirect carrying the token in the URL. **Proof:** capture the outbound request in the Network tab (only hosts we own; no OOB services) showing the full token in the Referer. Mitigated by `Referrer-Policy: no-referrer` + tokens in POST body — note their absence.
+Also test reset pages that 302 to an open redirect carrying the token in the URL. **Proof:** capture the outbound request in the Network tab (only hosts we own; no third-party OOB services) showing the full token in the Referer. Mitigated by `Referrer-Policy: no-referrer` + tokens in POST body — note their absence.
 
 ### Path 3: Predictable / Weak Reset Tokens
 ```
@@ -103,7 +103,7 @@ Weak or unthrottled answers alone: report only where the program accepts it, wit
 ```bash
 # (a) enumerate accepted redirect_uri patterns — does the provider accept *.target.com subdomains?
 GET /oauth/authorize?client_id=...&redirect_uri=https://anything.target.com/cb&response_type=code
-# (b) find a dangling subdomain (CNAME -> deprovisioned Heroku/S3/Azure/GH-Pages) via hunt-subdomain:
+# (b) find a dangling subdomain (CNAME -> deprovisioned Heroku/S3/Azure/GH-Pages) via hunt-integrations §5:
 dig +short staging.target.com    # CNAME -> nonexistent-app.herokuapp.com  (NXDOMAIN on the target)
 # (c) claim that host on the cloud provider, serve a callback that logs the ?code=
 # (d) send victim B the crafted authorize URL -> their code/token lands on your claimed subdomain
@@ -115,6 +115,14 @@ The victim's account exists in a pending/unverified state (invite not accepted, 
 
 ### Path 11: Passwordless / Magic-Link Abuse by Identifier
 A passwordless-signup / magic-login / OTP-login endpoint that sets or resets a password (or issues a session) given only an enumerable identifier (phone/email), with no token step. Probe `*passwordless*`, `*magic*`, `*/otp-login`, `*/signup`: does supplying only a phone/email set the password or return a session for that identity? Never enumerate identifiers; arbitrary-account reach is argued from the logic. Validate by taking our own test account B via its number alone. Disclosed: reports/143717.
+
+### CSRF on takeover-relevant actions
+
+- **Precondition:** a state-changing request that leads to takeover (email, password, MFA, linked login, API key) and relies on cookies.
+- **Test, one request each, on our own account B:** drop the anti-CSRF token; send A's token with B's session; switch to `GET` or a method-override parameter; send the JSON body as `text/plain`. Check the cookie's `SameSite` value first.
+- **Proof:** a page on another origin, opened in B's browser, changes B's setting (read-back). A replay with a tool alone is not proof.
+- **Control:** the same page with the cookie set to `Lax`/`Strict` behaviour, or the request with a required header, has no effect.
+- **Stop:** after one working action. Rule fit OK. Often rated Medium and often duplicated.
 
 ### ATO Severity Gate
 - **Critical** — zero/low victim interaction: Host-header reset poisoning, JWT forgery to victim endpoint, lax-redirect_uri auth-code theft, IDOR-driven email change → reset.
@@ -128,9 +136,7 @@ A passwordless-signup / magic-login / OTP-login endpoint that sets or resets a p
 
 - **`hunt-idor`** — The most reliable ATO primitive that needs no email control and no race. Chain primitive: `PATCH /api/users/{victimB_uid}` with attacker-A session + victim UID + `{"email":"attacker@evil.com"}` → trigger password reset → reset email arrives at attacker → full ATO, zero victim interaction (Path 5 + IDOR = Critical).
 - **`hunt-mfa-bypass`** — Path 7 is only Critical if it also bypasses MFA. Chain primitive: password-change endpoint accepts a new password with no current-password challenge AND no MFA step-up → cookie theft (XSS / token leak) → set new password from the stolen cookie → MFA-less ATO from any IP/device. (A login oracle is reported as an argued impact, never used to guess.)
-- **`hunt-oauth`** — Path 9 lives here. Chain primitive: `redirect_uri` validation accepts subdomain match (`*.target.com`) + `hunt-subdomain` reveals a dangling CNAME on `staging.target.com` → claim it on Heroku/S3 → host an OAuth callback → victim clicks the crafted authorize URL → code lands on the attacker subdomain → exchange for token → ATO. Always JSON-parse OAuth error bodies; never substring-match `access_token`.
+- **`hunt-oauth`** — Path 9 lives here. Chain primitive: `redirect_uri` validation accepts subdomain match (`*.target.com`) + recon reveals a dangling CNAME on `staging.target.com` → claim it on Heroku/S3 → host an OAuth callback → victim clicks the crafted authorize URL → code lands on the attacker subdomain → exchange for token → ATO. Always JSON-parse OAuth error bodies; never substring-match `access_token`.
 - **`hunt-api-misconfig`** — Path 6 (JWT) detail lives here too: alg:none, RS256→HS256 key confusion (sign with the JWKS public key as the HMAC secret), `kid` path-traversal / SQLi. Weak secrets: known-default check only (hunt-jwt-crypto), never cracking. Load it together with this skill for the JWK→PEM conversion mechanics.
-- **`hunt-host-header`** — Path 1 canonical primitive. Chain primitive: `POST /forgot-password` with `Host`/`X-Forwarded-Host: attacker.com` → mailer builds the link from the request Host → link points to `attacker.com/reset?token=XXXX` → victim clicks → token leaked → ATO. Confirm by reading the real email in our own victim inbox (marker host), not the reflected header.
 - **`offensive-osint`** — Path 8 context only: security-question answers are often public, which is the impact argument in a report. Never research real people; test only our own account B.
-- **`security-arsenal`** — Pull the Password-Reset Bypass Tables (`X-Forwarded-Host`, `X-Host`, `X-HTTP-Host-Override`, dual-Host smuggling), token-entropy payloads (sequential numeric, time-based predictable), the JWT attack table, and the always-rejected list for "rate-limit on /forgot-password" reports.
 - **`triage-validation`** — Run the Pre-Severity Gate before claiming Critical on an ATO that needs the victim to click a link AND enter credentials AND pass CAPTCHA. The reproducibility step (10-minute fresh-browser walkthrough taking over test account B from attacker A's session) separates Critical-paid from Self-XSS-tier rejected.

@@ -35,7 +35,8 @@ Argue the opposite on five axes and write one line each in README.md: **reachabi
 
 ## 2c. Dupcheck record, impact floor, platform gates (before any approval request)
 
-- **Dupcheck record (required):** `findings/<id>/dupcheck.txt` = `tools/dupcheck <program> "<endpoint name and class words>"` output plus a line each for Hacktivity/disclosed reports and the vendor changelog for that endpoint name. Redo it when the finding is older than 3 days. After a class-level duplicate on a program, that class there is a primitive, not a report (no sibling reports).
+- **Dupcheck record (required):** `tools/dupcheck <program> "<endpoint name and class words>" --out findings/<id>` writes `dupcheck.txt`. Add a line each for Hacktivity/disclosed reports and the vendor changelog for that endpoint name under `## notes`, which a re-run keeps. Redo it when it is older than 3 days. After a class-level duplicate on a program, that class there is a primitive, not a report (no sibling reports).
+- **Gate record (required):** `findings/<id>/gate.yaml` holds class, demonstrated and inferred impact, victim, the manifest row that shows it, the by-design quote with its URL (or a sibling-control row), the nearest exclusion and the predicted objection with its answer. The full key list is at the top of `tools/dash_lib/gate.py`. The independent reproducer writes the objection, not the hunter. After the reproducibility gate (section 7) run `tools/finding-lint --gate findings/<id>` and paste its output into the approval request. The gate checks that records exist, are fresh and agree with each other, not that they are true.
 - **Impact floor:** a report needs (i) a consequence shown in our own evidence (a leak path, a changed state, not "unguessable ID, honest Low") and (ii) the program's reward-table row showing the asset tier pays. Missing either: kill or keep as primitive.
 - **Predicted objection:** if our own README says "admin can do this / by design", keep it as a primitive unless a doc or UI promise contradicts it.
 - **Bugcrowd P(accept) gate:** accuracy = Accepted / (Accepted + Rejected + N/A); Duplicate and Informational are excluded, and the new-account limit lifts above 50%. One N/A costs two accepted reports. Submit to Bugcrowd only if a triager would accept it from a fresh account with the click path alone; borderline P4 or by-design risk is not submitted. Order the queue by acceptance likelihood. YWH refunds credits on Duplicate/Informative and costs on Invalid, so dups are cheap there and invalid is not.
@@ -120,6 +121,21 @@ Missing headers (CSP/HSTS/XFO), SPF/DKIM/DMARC, cookie flags, banner or version 
 | Low-role read of a secret | the secret used to act (sign, call API) | severity of that action |
 
 Every primitive that doesn't pay alone goes as one line into `notes/primitives.md`.
+
+### When a proof fails: name one cause first
+
+Compare the failed exchange with a normal answer of the same route. No new request is needed for this.
+
+| cause | sign | next step |
+|---|---|---|
+| stale session | 401 or login redirect on the baseline too | log in again, repeat once |
+| CSRF drift | token or nonce error | fetch a fresh token, repeat once |
+| WAF or bot block | block page instead of the app's error | stop that payload class, never bypass |
+| schema reject | validation error naming a field | fix the request shape, repeat once |
+| encoded or stripped | our input comes back escaped or shortened | note the filter; different class or drop |
+| the app refused | normal request shape, clean denial | record the negative and stop |
+
+A rate-limit answer says nothing about the claim: wait or stop. Only the last row is a negative result.
 
 ## 10. Kill fast
 

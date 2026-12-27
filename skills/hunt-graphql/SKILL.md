@@ -5,7 +5,7 @@ sources: hackerone_public, github, gitlab_security
 report_count: 26
 ---
 
-> Adapted from `hunt-graphql` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-graphql` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## Crown Jewel Targets
 
@@ -230,6 +230,8 @@ grep -Eo '"(/[a-z0-9/_-]*graphql[a-z0-9/_-]*)"' bundle.js
 
 ## Bypass Techniques
 
+**Transport parity:** if the API also speaks WebSocket (`graphql-ws`), repeat one denied operation over the socket (hunt-advanced T4).
+
 **Defense: Introspection disabled**
 - Bypass via field suggestion errors — send invalid field names and parse "did you mean X?" responses
 - No wordlist field-name guessing (clairvoyance-style tools are brute force; only `tools/gql-recover` where the program allows it)
@@ -371,5 +373,4 @@ The following real, verified bug-bounty / coordinated-disclosure cases extend th
 - **`hunt-api-misconfig`** — GraphQL mutations are mass-assignment magnets: clients send full input objects, server merges. Chain primitive: GraphQL mutation + extra fields (`isAdmin:true`, `verified:true`) → mass assignment → role escalation.
 - **`hunt-business-logic`** — GraphQL aliases let you call the same mutation N times in one request, defeating per-request rate limits. Chain primitive: aliased mutation + business-logic flaw → coupon redeemed N times in single network round-trip.
 - **`hunt-race-condition`** — GraphQL batching collapses N mutations into one HTTP packet — perfect single-packet race vehicle. Chain primitive: GraphQL batch + race → atomic-update missing → double-spend balance.
-- **`security-arsenal`** — Load the GraphQL Payload Pack: introspection query, schema-suggestion error probe, alias template for authz probes. No depth-bomb or batch DoS payloads (no DoS under our rules).
 - **`triage-validation`** — Apply the Body-Diff Rule: introspection alone is informational; require a concrete cross-tenant read or mutation-with-impact PoC before submitting.
