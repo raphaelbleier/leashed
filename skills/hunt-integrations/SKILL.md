@@ -38,7 +38,7 @@ The integration acts with the vendor's or the installer's identity. Ask: whose r
 - Webhook/connector **created by a member keeps firing after removal** (posts as a deactivated user, syncs data to the ex-member's endpoint).
 - **Connector reads with the installer's rights, writes where the triggerer points:** a low role triggers a sync/export that runs as admin (Zapier-style automations, "run as owner" flows, scheduled jobs).
 - **Signature secrets:** readable by low roles, shared across tenants, static, or not checked on the inbound side (forge inbound events into our own tenant B from tenant A's secret).
-- **Outbound fetches** (webhook test, import from URL, link preview, OAuth custom provider URLs): response stored or reflected -> `ssrf-read`. Internal targets only where the program allows SSRF testing; never OOB callback services, use our own marker host only if the program permits.
+- **Outbound fetches** (webhook test, import from URL, link preview, OAuth custom provider URLs): response stored or reflected -> `ssrf-read`. Internal targets only where the program allows SSRF testing; never third-party callback services; our own receiver (`tools/oob`, docs/oob.md), and only when the engagement's `oob` capability is valid.
 - **Inbound email/chat-to-ticket bridges:** `email-trust` (Ticket Trick shape, hunt-chains #14), always on our own tenant mailbox.
 
 ## 3. Vendor SDKs, CLI, mobile and desktop clients
@@ -54,14 +54,28 @@ Offline analysis only: public source, APK from public mirrors into `${LEASHED_DA
 
 - **Secrets:** search the vendor's public orgs (code, commit history, gists of org members only if the program counts them) for keys that belong to in-scope assets: `<vendor>_api_key`, `sk_live`, `AKIA`, Slack/xox, private keys, `.env`, terraform state, Postman collections. Docs and example repos with "live" keys. Client bundles with server-side keys (`tools/jswatch`).
 - **CI configs:** `pull_request_target` with head checkout, `workflow_run` artifact trust, secrets echoed to public logs, self-hosted runners on public repos, long-lived cloud keys in workflow env. Report the configuration with a reading of the workflow file and, if public, the log line. Never trigger it (limit 2).
+- **Current GitHub defaults** (a risky workflow file alone no longer proves anything):
+  - Since 2026-12-02 `pull_request_target` is blocked by default in public repositories unless an Actions policy allows it, and since 2025-12-08 the workflow is always read from the default branch. Claim it only with an observed run after that date, or for a trigger the default does not block.
+  - `actions/checkout` v7 refuses fork pull-request code under `pull_request_target` and `workflow_run`, backported to supported majors on 2026-07-20. Check the pin: a SHA or minor-version pin stays on the old behaviour.
+  - Since 2026-06-26 untrusted triggers get a read-only default-branch cache unless a write `cache-mode` is declared, so cache poisoning needs that line.
+  - Still worth reading: `issue_comment` followed by `gh pr checkout` or `git fetch`, artifacts trusted by a `workflow_run` job, old action pins, an explicit policy allow.
+  - Offline linters (for example zizmor without a token) find candidates. Precondition: the repository is listed by the program. Proof: the file plus a public run log. Control: the same job on a normal pull request shows no secret or write token. Stop at reading. Source: https://github.blog/changelog/
 - **Internal package names** referenced in public manifests, lockfiles or source maps that are unclaimed on the public registry: report as dependency-confusion exposure with the evidence. Never register the name (limit 1).
 - **Which program owns it:** a leak only counts if the program lists the repo/org or the secret unlocks an in-scope asset. Check `rules-current.md` for "leaked credentials" policy wording (many programs pay only for valid, in-scope secrets; some exclude GitHub leaks entirely).
 
 ## 5. Abandoned in-scope subdomains
 
 - Sources: `scope.yaml` wildcards, certificate transparency (crt.sh reading is research), the vendor's docs and old blog posts, JS bundles referencing retired hosts.
+- Triage by CNAME and provider error page before claiming (re-check the list, providers change): usually claimable are S3, Elastic Beanstalk, Bitbucket and several small SaaS hosts; usually not are CloudFront, ELB, Fastly, Firebase, Fly.io. GitHub Pages is blocked where the owner verified the domain.
 - Dangling CNAME/NS to a claimable provider (fingerprints: https://github.com/EdOverflow/can-i-take-over-xyz). Proof per limit 5.
 - Raise impact through chains, not through the takeover itself: parent-domain cookies, `*.vendor.com` in CORS allowlists, OAuth `redirect_uri` wildcards, CSP `script-src`, postMessage origin allowlists (hunt-chains #17, #18).
+
+### Storage the app itself references
+
+- **Precondition:** a bucket, blob or GCS URL appears in the app's own responses or bundles and `scope.yaml` covers that host. No name guessing.
+- **Test:** one anonymous list request; for signed URLs of our own objects, check expiry, then use A's signature on B's object key once, and as B after access was removed.
+- **Proof:** the listing shows objects, or the other key is served. **Control:** an unsigned request for the same object is denied.
+- **Stop:** at the listing header or one marker object of our own B. Never download other objects. Rule fit OK when the host is in scope. Not lab-tested.
 
 ## 6. Recording
 

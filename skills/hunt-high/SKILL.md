@@ -48,7 +48,7 @@ Write `work/surface.md`. Browse every role you hold through playwright-cli so Ca
 - **Files and fetchers:** upload, import, preview, render, download by ID, webhooks, URL fetchers (SSRF).
 - **AI/agent/MCP features** (only where the program lists them in scope): load `hunt-ai-agents` before testing them.
 
-Per item: object ID type (sequential, UUID, leaked), where authorization is decided, APIs the UI never calls. Tag the crown-jewel lines `[cj]` (`tools/coverage-gaps` checks each has a ledger row).
+Per item: object ID type (sequential, UUID, leaked), where authorization is decided, APIs the UI never calls. Tag the crown-jewel lines `[cj:idor,authz]` with the classes to test on that surface (`tools/coverage-gaps <slug> --check` wants a ledger row for every surface x class cell, and fails on a bare `[cj]`).
 - **Permission tree:** find the calls that ship the permission model (`permissions`, `menus`, `routes`, `userRouteAuth`, `role_permissions`, `acl`, `abilities`, `features`, `bootstrap`, `me?include=permissions`). Save every permission key and the route/component it gates in `work/perm-tree.md`. Each key the low role lacks is a matrix row: find the API call that key's component makes (jswatch) and call it as the low role. Opening hidden modules in our own browser: `hunt-advanced` T10 §2b.
 - **Dashboard products** (Grafana, Kibana, Metabase, Superset and similar): before logging in, read the boot data on the login page and the public settings endpoints; they often list orgs, plugins, auth providers and feature flags.
 - **Pre-auth framework routes:** for the detected stack, test only the named built-in routes (Spring actuator, Symfony `_profiler`, `rails/info`, Django `__debug__`, `tools/advisory-feed --stack` output), one request each. No route lists beyond them.
@@ -83,6 +83,8 @@ List features above our tier (Business/Enterprise, SSO, SCIM, audit log, approva
 **`work/hypotheses.md`** is the candidate ledger. Columns: id, hypothesis, asset, impact if true, guard evidence (where the check lives), minimal witness (the one request that proves it), **proof level**, status.
 - L0 idea, L1 surface confirmed (endpoint exists, reachable by the subject), L2 guard located (we know where the check is and whether it runs before the side effect), L3 bypass confirmed with own accounts and a negative control, L4 validator + independent reproduction passed.
 - A guard that runs after the side effect, or only in the UI, does not count as a guard.
+- **Re-rank after each closed row.** Drop, add and reorder the open rows from what that result taught about the guard. After two failed variants of one approach, change the approach (layer, transport, identity), not the parameter.
+- **Delegated tests** return one coverage row per surface x class with outcome and evidence-ref. A missing outcome is `needs_follow_up`, never `no_issue_found`.
 - Keep two short lists at the bottom: **validated secure** (what was tested and held) and **attempted, failed** (so nobody re-tests it).
 - **Closing a lead:** an L1/L2 line is closed only by (a) a test with a result, (b) a by-design quote from docs or a UI string (`tools/docs-grab search`), or (c) `parked: needs <exact precondition>`. "Likely/probably by design" without a quote leaves it **open**. Open leads go to the top of the next session's brief and get tested before any new matrix cells.
 - **Re-examine an unproven negative once** before closing it: if it rests on a single probe or on inference (no request against a control we set up), run one more probe by a mechanically different route (other transport, other request shape, other state) and only then close it.
@@ -90,7 +92,7 @@ List features above our tier (Business/Enterprise, SSO, SCIM, audit log, approva
 
 **Passive candidate queue:** run `tools/access-gaps <slug>` after every browse session with A and B, before choosing the next tests. Its route matrix gives refused-only and single-identity routes (matrix rows), and its object-flow report gives producer→consumer id triples for `hunt-idor` step 0. Zero extra requests.
 
-**`work/coverage.tsv`** is the coverage ledger, one row per surface x class tried: `surface<TAB>class<TAB>outcome<TAB>evidence-ref<TAB>date`, outcome one of `reported`, `no_issue_found`, `ruled_out`, `not_applicable`, `needs_follow_up`. Evidence-ref is a proxylog ts, a `work/test-log.md` line or a docs quote. A negative outcome without an evidence-ref does not count as tested. Format and checker: `notes/tools/coverage-gaps.md`.
+**`work/coverage.tsv`** is the coverage ledger, one row per surface x class tried: `surface<TAB>class<TAB>outcome<TAB>evidence-ref<TAB>date`, outcome one of `reported`, `no_issue_found`, `ruled_out`, `not_applicable`, `needs_follow_up`, `waived:<reason>`. Evidence-ref is a proxylog ts, `caido:<id>`, a file in the engagement such as `work/test-log.md:<line>`, a quoted docs sentence or a URL. A negative outcome counts as tested only with an evidence-ref that exists. A `needs_follow_up` row carries its reason in that column. Format and checker: `tools/coverage-gaps --help`.
 
 Rank by impact: (1) cross-tenant/cross-account read/write of sensitive data and ATO; (2) money and business logic; (3) privilege escalation in a tenant, admin function exposure; (4) SSRF to internal (metadata only where allowed); (5) stored XSS in privileged or cross-user context.
 
@@ -115,7 +117,7 @@ A denial means "the check exists here", not "the object is safe". A hit means "t
 - [ ] **client-side-only check:** replay the subject's own token straight to the backend
 - [ ] **advisory vs enforcing call:** one call says `allowed:false`, another one does it anyway
 
-Record every result in the matrix, and each surface x class closed in `work/coverage.tsv` with its evidence-ref. Build the sibling list from the JS bundle or the shipped GraphQL operations, not from guessing.
+Record every result in the matrix, and each surface x class closed in `work/coverage.tsv` with its evidence-ref. After a confirmed finding, run `tools/coverage-gaps <slug> --siblings <class> <route>` (needs `work/access-gaps.json` from `tools/access-gaps`) for the routes not yet tested for that class. Build the sibling list from the JS bundle or the shipped GraphQL operations, not from guessing.
 
 Budget the replay matrix at about 45 min (or ~150 cells), whichever comes first. Then move on to §3c even if cells are left: write them down as untested.
 
@@ -157,7 +159,7 @@ Run `triage-validation` as soon as a candidate reaches L3. Kill or park when it 
 ## 5b. Stop rules
 
 - Role setup not working after **20 min**: park, log the blocker.
-- **90 min** of authenticated testing without an inconsistency in the matrix: log the untested cells and leftovers in `hypotheses.md`, switch target. The 90 min must include §3c. Before switching, run the **exit checklist** (≤15 min, no new traffic classes): every L1/L2 lead is closed per §2 or parked with its exact precondition; the §3c minimum ran at least once; `tools/coverage-gaps <slug>` shows no negative without an evidence-ref and every `[cj]` surface has a row (open cells stay `needs_follow_up`); `tools/gadget-index --program <slug>` was run and each open need has a NEED-SEARCH line (`hunt-chains` §3); the next-session plan names the top 3 tests as exact requests. Without this, report the session as "incomplete", not "target exhausted".
+- **90 min** of authenticated testing without an inconsistency in the matrix: log the untested cells and leftovers in `hypotheses.md`, switch target. The 90 min must include §3c. Before switching, run the **exit checklist** (≤15 min, no new traffic classes): every L1/L2 lead is closed per §2 or parked with its exact precondition; the §3c minimum ran at least once; `tools/coverage-gaps <slug> --check` exits 0 (every declared `[cj:classes]` cell has a row; a cell left open is `needs_follow_up` with its reason or `waived:<reason>`); `tools/gadget-index --program <slug>` was run and each open need has a NEED-SEARCH line (`hunt-chains` §3); the next-session plan names the top 3 tests as exact requests. Without this, report the session as "incomplete", not "target exhausted".
 - **Environmental failure** (TLS error, proxy/chain down, tool or permission error): one retry at most, then stop that line of work and hand the user one copy-pasteable command or step (`tools/notify-human`, generic text). Never hunt for a way around it.
 - Enforcer 403/429, any target 429 or IP block, or a second target block page: stop the session (docs/operating-rules.md).
 - A single target WAF/bot block page (HTML 403, "Access blocked") on one payload: drop that payload class for the target. No variants, encodings or retries of it, because that would be WAF bypass. Log it and continue only with work that does not send that class (plain authz/state requests with normal bodies). A JSON 403 from the app's own authz check is a test result, not a block. Don't probe XSS/SSRF on a WAF/bot-protected front before the authz and state work is done.
@@ -169,7 +171,7 @@ No validator, no report. Each finding gets a script under `findings/<id>/` that 
 - XSS: playwright-cli asserts a unique marker executed, not just reflected
 - ATO: the full flow ends with the attacker session in the victim account, shown with the victim's marker
 - business logic/race: before/after state read back from the API
-- SSRF: an in-app reflection channel (webhook delivery log, preview, render output, error differential), never third-party OOB services
+- SSRF: an in-app reflection channel (webhook delivery log, preview, render output, error differential), or our own receiver (`tools/oob`) when the `oob` capability is valid; never third-party OOB services
 
 ## 7. Independent reproduction, then report
 

@@ -5,7 +5,7 @@ sources: hackerone_public, owasp_api_top10_2023, public_research
 report_count: 0
 ---
 
-> Adapted from `hunt-api-misconfig` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-api-misconfig` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## 12. API SECURITY MISCONFIGURATION
 
@@ -16,6 +16,10 @@ User.update(req.body)  // body has {"role": "admin"} → privilege escalation
 **Where to get the field names (our order):** per module, trigger each operation type once as the highest role we hold (first list load, search, advanced filter, create, edit, bulk action, export, sort) and diff the request bodies. Then list the fields the JS knows for that object (form validators, zod/yup schemas, TypeScript types, admin forms) that our low role's UI never sends. Those "known but never sent" fields are the mass-assignment candidates (role, owner/tenant ids, plan, price, verified, limits) and the filter-leak inputs for `hunt-advanced` T9. Send one per request on our own object, then read the object back.
 
 **Field discovery step 0 (error-driven, before guessing names):** (a) send the create/update request with an empty object `{}`, then with each known field removed one at a time; collect every field the validator names. (b) Send one wrong-typed value per field (`"x"` for a number, `1` for a string) so the error names the expected type and enum; enums often list `admin`, `owner`, `internal`. (c) Add the hidden fields from (a) and (b) as mass-assignment candidates, one per request, own objects only. An enum value in an error is the shortest path to a role field. No parameter wordlists.
+
+**Body contract, one change per request** (precondition: a write on our own object that works unchanged; cap about 20 requests per route). Besides the removal and type probes above, try `null`, an array and an object for each field and sort the answers into required, typed, silently ignored or unknown. A field that is accepted and persisted although the UI never sends it is the lead; proof is the read-back, control a random field name that is ignored. Stop when the fields are sorted. Writes only where the engagement allows them. Rule fit OK.
+
+**Proxy path handling** (precondition: nginx or a similar proxy in front; one request each, stop at the first proof): alias off-by-slash (`/static../`), doubled slashes past a path rule, a client-sent `X-Forwarded-For` or `X-Forwarded-Proto` that changes access. Proof: a file or route that the plain path denies; control: the plain path stays denied. Never download heap dumps or environment files. Not lab-tested.
 
 **gRPC-web:** if the client sends `application/grpc-web(+proto)`, try server reflection once; then run the per-method authz matrix (A/B/anon) on the methods the client calls, decoding messages with the `.proto` or descriptors recovered from the bundle.
 
@@ -211,8 +215,7 @@ Authorisation decorators applied to top-level entity sets; the engine joins alon
 
 NSwag is the Swagger/OpenAPI toolchain for ASP.NET Core. Default routes (`/swagger`, `/swagger/v1/swagger.json`, `/swagger/index.html`) ship enabled in many .NET 6/7/8 projects and developers leave them on in production. The exposed spec discloses every endpoint, HTTP methods, parameter names + types + formats + max-lengths, models, validation rules — a complete attack-map in JSON.
 
-### Default discovery paths (cross-references `web2-recon`)
-
+### Default discovery paths
 ```
 # NSwag / Swashbuckle (ASP.NET Core)
 /swagger, /swagger/index.html, /swagger/v1/swagger.json, /swagger/v2/swagger.json, /swagger/v3/swagger.json
@@ -271,7 +274,6 @@ Tools: read the spec offline (`jq`, `tools/proxylog2openapi` for our own traffic
 
 - **`hunt-ato`** — Mass assignment on signup/profile is the fastest path to admin. Chain primitive: API mass assignment + `hunt-ato` → `role=admin` set on signup → ATO via privileged role on first login.
 - **`hunt-auth-bypass`** — JWT flaws collapse the entire auth layer. Chain primitive: JWT `alg=none` + `hunt-auth-bypass` → impersonate any user by setting `sub` to victim ID, no signature required.
-- **`hunt-rce`** — Prototype pollution gadgets in Node.js dependencies (lodash, mongoose, jQuery) reach `child_process.spawn`. Chain primitive: Prototype pollution (`__proto__.shell=true`) + `hunt-rce` (Node.js gadget chain) → RCE on the API node.
-- **`hunt-subdomain`** — CORS regex with wildcard subdomain trusts a takeoverable host. Chain primitive: CORS allowlist `*.target.com` + subdomain takeover → attacker-controlled origin reads credentialed API responses.
-- **`security-arsenal`** — Load the JWT Attack Payloads section (alg=none, kid path traversal, JWK injection, embedded JWK) and the Mass-Assignment Field Wordlist (`is_admin`, `role`, `verified`, `permissions`, `org_id`, `tenant_id`).
+- **`hunt-injection`** — Prototype pollution gadgets in Node.js dependencies (lodash, mongoose, jQuery) reach `child_process.spawn`. Chain primitive: Prototype pollution (`__proto__.shell=true`) + a Node.js gadget chain) → RCE on the API node.
+- **`hunt-integrations`** — CORS regex with wildcard subdomain trusts a takeoverable host. Chain primitive: CORS allowlist `*.target.com` + subdomain takeover → attacker-controlled origin reads credentialed API responses.
 - **`triage-validation`** — Apply the Server-Policy-vs-State gate: a permissive CORS header alone is informational; demonstrate actual cross-origin credentialed read of sensitive data before reporting.

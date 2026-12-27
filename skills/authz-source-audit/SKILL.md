@@ -116,6 +116,8 @@ Group rows that should share one control and diff them. The signal is inconsiste
   unpatched siblings (`variant-analysis`). Encode the missing guard as an Opengrep/Semgrep rule
   (see `semgrep-rule-creator`) and run it over the whole repo.
 
+**Tie suspects to live routes.** Run the same diff over source recovered from source maps, and join each row to a route and parameter seen in traffic (`tools/access-gaps`). Test first the handlers that lack the guard most of their file has and take a known ID parameter. A suspect needs one confirm line: route, method, parameter, class, `file:line`, login.
+
 ## 5. Converge
 
 Repeat steps 3-4 until a pass adds no new row or suspect (llm-sast-scanner convergence idea),

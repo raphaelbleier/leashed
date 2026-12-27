@@ -5,7 +5,7 @@ report_count: 19
 sources: hackerone_public
 ---
 
-> Adapted from `hunt-cors` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-cors` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 # HUNT-CORS — Cross-Origin Resource Sharing Misconfiguration
 
@@ -42,7 +42,7 @@ browser, you do not have a High. Do not submit header-diffing alone.
   correct payload depends on *which* flaw (see Phase 3 — this is where most
   skills get it wrong).
 - **Subdomain takeover → trusted origin** — a dangling subdomain that the CORS
-  policy trusts; take it over, host the PoC there (see hunt-subdomain).
+  policy trusts; take it over, host the PoC there (see hunt-integrations §5).
 - **postMessage missing/loose origin check** — handler that processes
   `event.data` without strictly validating `event.origin`.
 
@@ -135,14 +135,14 @@ done
 ```
 A bypass is real only if the server reflects **your registerable origin** into
 `ACAO` with `ACAC: true`. `evil.target.com` reflecting back is NOT a bug unless
-you can actually control a `*.target.com` host (then see Phase 6 / hunt-subdomain).
+you can actually control a `*.target.com` host (then see Phase 6 / hunt-integrations §5).
 
 ### Phase 3b — Trusted insecure (HTTP) origin
 If ACAO reflects/allows any `http://` origin (even a correctly-anchored in-scope one) with ACAC:true, a network attacker on that cleartext host injects a page that reads the authed cross-origin body — no regex flaw needed, the plaintext scheme IS the flaw.
 ```bash
 curl -s -D- -o/dev/null "https://$TARGET/api/me" -H "Origin: http://sub.$TARGET" -H "Cookie: $SESSION" | grep -i access-control
 ```
-Real only if a MITM can occupy that http origin (no HSTS-preload). Pair with `hunt-tls-network`. (PortSwigger: CORS with trusted insecure protocols.)
+Real only if a MITM can occupy that http origin (no HSTS-preload). (PortSwigger: CORS with trusted insecure protocols.)
 
 ### Phase 4 — Pre-flight (OPTIONS) gating bypass
 Non-simple requests (custom headers, `PUT`/`DELETE`/`PATCH`, non-simple
@@ -184,7 +184,7 @@ fetch("https://TARGET/api/me", {credentials: "include"})
   .then(r => r.text())
   .then(d => {
     document.getElementById("out").innerText = d;        // prove readable body
-    // proof = the body rendered here; no OOB exfil (our rules forbid callback services)
+    // proof = the body rendered here; no exfil to third-party callback services
   })
   .catch(e => document.getElementById("out").innerText = "BLOCKED: " + e);
 </script></body>
@@ -231,7 +231,7 @@ grep -rEn "addEventListener\(['\"]message" recon/$TARGET/ --include="*.js" \
 #   no check at all
 ```
 postMessage is a separate class from HTTP CORS — impact is DOM-side (XSS,
-client-side auth bypass). See hunt-dom for exploitation depth.
+client-side auth bypass). See hunt-xss Chain 5 for exploitation depth.
 
 ---
 
@@ -254,11 +254,11 @@ overridden setter; proof is victim B's marker data in that page.
 | CORS finding | Chain to | Impact |
 |---|---|---|
 | Reflects attacker origin + creds | Browser-read `/api/me`, `/api/tokens`, `/api/csrf` | PII + token + CSRF-token theft → often ATO |
-| Reflects origin + reads CSRF token | hunt-csrf: steal token → forge state change | CSRF on CSRF-protected forms |
+| Reflects origin + reads CSRF token | hunt-ato CSRF: steal token → forge state change | CSRF on CSRF-protected forms |
 | Pre-flight allows arbitrary method/header | Drive authed `PUT`/`DELETE` from evil origin | Cross-origin state change |
 | Trusted subdomain has XSS | hunt-xss → run 5a from trusted origin | Reliable credentialed read |
-| Dangling trusted subdomain | hunt-subdomain takeover → host 5c there | Full credentialed read |
-| postMessage no/loose origin check | hunt-dom: inject iframe, send crafted message | DOM XSS / client auth bypass |
+| Dangling trusted subdomain | hunt-integrations §5 takeover → host 5c there | Full credentialed read |
+| postMessage no/loose origin check | hunt-xss Chain 5: inject iframe, send crafted message | DOM XSS / client auth bypass |
 
 ---
 
@@ -276,7 +276,7 @@ overridden setter; proof is victim B's marker data in that page.
   match and is not a bug.
 - **`evil.target.com` reflecting is not automatically a bug** — it is an
   in-scope subdomain by design unless you can actually control it.
-- **No OOB confirmation:** our rules forbid Collaborator/oastify exfil. The
+- **No third-party OOB confirmation:** no Collaborator/oastify exfil. The
   proof is the read body rendered in our own PoC page (5a/5b) for our own victim
   account B, with B's marker data visible.
 - **Sensitive data requirement.** A readable `/api/health` is not High. Tie the

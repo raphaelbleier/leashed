@@ -5,7 +5,7 @@ report_count: 6
 sources: hackerone_public
 ---
 
-> Adapted from `hunt-jwt-crypto` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-jwt-crypto` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 # HUNT-JWT-CRYPTO — Forgeable JSON Web Tokens (A04 Cryptographic Failures)
 
@@ -86,7 +86,7 @@ attacker-controlled and reaches a dangerous sink.
 COND: only with a JWKS on a host we own that is allowed for this engagement, i.e. an
 in-scope object we control (a file we upload to the target's own storage, an own tenant
 page, an own allowed host listed in `scope.yaml`). Never a third-party or attacker host,
-never a callback service.
+never a third-party callback service. Our own receiver (`tools/oob`, valid `oob` capability) can show that the URL was fetched, but it cannot serve a key set.
 ```
 1. Put a JWKS with our own public key on that allowed own host/object.
 2. Set the token's `jku` (or `x5u`) header to that URL and sign the edited payload

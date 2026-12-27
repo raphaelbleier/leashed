@@ -7,6 +7,7 @@ Every skill is reference text for a person or an agent. None of them runs by its
 | hunt-high | Method for High/Critical findings on a live programme: policy gate, authz matrix, sibling sweep, stop rules | Original | Apache-2.0 |
 | hunt-advanced | State, second-parser and setup-heavy tactics (workflow desync, plan state machines, second-order authz, parser differentials, ORM filter leaks) | Original; cites public research by link | Apache-2.0 |
 | hunt-ai-agents | Authorisation bugs in AI assistants, agents, RAG and MCP servers, proven in-band | Original; cites public research by link | Apache-2.0 |
+| hunt-injection | SQL, NoSQL, template, command, XXE, path and deserialization injection with harmless discriminating probes; not lab-tested | Original; cites public research by link | Apache-2.0 |
 | hunt-chains | Gadget taxonomy and catalogue of chain shapes for turning Lows into High/Critical | Original; cites public write-ups by link | Apache-2.0 |
 | hunt-identity-tenancy | SSO/SAML/SCIM, account linking, invites, stale credentials, tenant routing | Original; cites public research by link | Apache-2.0 |
 | hunt-integrations | Trust the product extends to apps, webhooks, SDKs, public repos and dangling subdomains, with hard limits | Original | Apache-2.0 |

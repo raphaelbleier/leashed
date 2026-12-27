@@ -1,11 +1,11 @@
 ---
 name: hunt-auth-bypass
-description: Hunting skill for auth bypass vulnerabilities. Built from 12 public bug bounty reports across SAML XSW / parser-differential (GitHub Enterprise CVE-2025-25291/25292), SAML signature stripping (Uber, Rocket.Chat, samlify CVE-2025-47949), SAML domain enforcement bypass via control characters (HackerOne 2024), partner-portal cross-IdP assertion reuse (Slack), WordPress XMLRPC bypassing SSO (Uber), JWT alg-confusion HS256/RS256 (Jitsi), JWT signature-validation skip (Linktree, Newspack), and token-audience confusion (Argo CD CVE-2023-22482). For standalone JWT signature/crypto forging (alg:none, key confusion, kid/jku) see hunt-jwt-crypto; this skill covers JWT only inside SSO/SAML/token-trust bypass chains. SAML assertion-layer attacks (XSW, comment injection, signature stripping, XXE-in-assertion) are owned by hunt-saml; this skill owns the broader cross-protocol auth-bypass taxonomy. Use when hunting auth bypass — see the Legacy-Protocol Matrix for branded-UI vs legacy-endpoint patterns.
+description: Hunting skill for auth bypass vulnerabilities. Built from 12 public bug bounty reports across SAML XSW / parser-differential (GitHub Enterprise CVE-2025-25291/25292), SAML signature stripping (Uber, Rocket.Chat, samlify CVE-2025-47949), SAML domain enforcement bypass via control characters (HackerOne 2024), partner-portal cross-IdP assertion reuse (Slack), WordPress XMLRPC bypassing SSO (Uber), JWT alg-confusion HS256/RS256 (Jitsi), JWT signature-validation skip (Linktree, Newspack), and token-audience confusion (Argo CD CVE-2023-22482). For standalone JWT signature/crypto forging (alg:none, key confusion, kid/jku) see hunt-jwt-crypto; this skill covers JWT only inside SSO/SAML/token-trust bypass chains. SAML assertion-layer attacks (XSW, comment injection, signature stripping, XXE-in-assertion) are covered in hunt-identity-tenancy; this skill owns the broader cross-protocol auth-bypass taxonomy. Use when hunting auth bypass — see the Legacy-Protocol Matrix for branded-UI vs legacy-endpoint patterns.
 sources: github, hackerone_public, github_security_lab, projectdiscovery_research
 report_count: 12
 ---
 
-> Adapted from `hunt-auth-bypass` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no out-of-band callback services, own accounts only); program-specific references removed; header added. See NOTICE.
+> Adapted from `hunt-auth-bypass` in Claude-BugHunter (Sachin Sharma / elementalsouls, https://github.com/elementalsouls/Claude-BugHunter), licensed CC BY 4.0. Changes: commands and procedures rewritten to this repository's operating rules (no scanners, no brute force, no third-party callback services, own accounts only); program-specific references removed; header added. See NOTICE.
 
 ## Crown Jewel Targets
 
@@ -118,6 +118,15 @@ passport.js authenticate
 
 ---
 
+### Signature wrapping by library family
+
+- **Precondition:** the service provider accepts SAML, its library is Ruby or PHP, and we have our own tenant with our own test IdP (`tools/saml-idp`).
+- **Test:** take a signed response for our account A, wrap it with an assertion naming our account B (attribute pollution, namespace confusion or empty canonicalization), one POST per variant.
+- **Proof:** a session as B without an IdP assertion for B. **Control:** the same forged assertion without the wrapped signature is rejected.
+- **Stop:** after one session as our own B, or after three variants. Rule fit OK. Not lab-tested. Source: https://portswigger.net/research/the-fragile-lock
+
+---
+
 ## Legacy-Protocol Matrix (Probe These First on Any Custom-Branded Login)
 
 When a target has a custom, branded login UI (e.g. `customlogin.aspx`, `/auth/signin`, `/account/login`), **always probe the platform's legacy protocol endpoints with native credentials** in parallel. These endpoints frequently outlive the custom UI's protections and accept native credentials with NO rate limit, NO MFA challenge, NO CAPTCHA, NO anti-automation. This is the WordPress XMLRPC pattern generalised across CMS / portal / framework stacks.
@@ -146,7 +155,7 @@ When a target has a custom, branded login UI (e.g. `customlogin.aspx`, `/auth/si
 | **Oracle EBS / PeopleSoft** | `/OA_HTML/AppsLogin`, `/psp/*/?cmd=login` | Native ERP credentials |
 
 **How to use:**
-1. Identify the tech stack from headers + paths (use `hunt-misc` Attack Surface Signals).
+1. Identify the tech stack from headers + paths (Attack Surface Signals above).
 2. Find the row above that matches.
 3. Probe the legacy endpoint anonymously to confirm it's reachable and not 403/404.
 4. Test with our OWN account's credentials (one correct, one wrong) to confirm it accepts native credentials and returns differential responses (success vs failure). The finding is usually that it accepts them at all while the UI enforces SSO/MFA.
@@ -379,7 +388,7 @@ The following real, verified bug-bounty / coordinated-disclosure cases extend th
 
 ## Duende BFF — Token-Confusion & Session-Fixation (2024-2026 surface)
 
-Duende BFF deployments expose two distinct auth-bypass families beyond the CSRF angle covered in `hunt-csrf`. Both are documented architectural realities, not unicorn CVEs.
+Duende BFF deployments expose two distinct auth-bypass families beyond the CSRF angle covered in `hunt-ato`. Both are documented architectural realities, not unicorn CVEs.
 
 ### Attack class 1 — YARP `UserOrClient` / `UserOrNone` privilege escalation
 
@@ -408,8 +417,8 @@ If `SlidingExpiration=true` (default) and `ExpireTimeSpan` is large (e.g. 8h), a
 No Duende.BFF-direct CVE exists. The three classes are exploitable via real-world misconfigurations; CVE-2024-51987 and CVE-2025-26620 in the adjacent `Duende.AccessTokenManagement` packages make token-confusion a confirmed family. **Report by chain impact** (e.g., "low-priv session reaches admin-scope downstream API via UserOrClient route" → Critical) rather than by CVE citation, since the issue is design-level.
 
 Cross-references for the chain:
-- `hunt-csrf` — the role-partitioned antiforgery class (the CSRF angle on the same BFF surface).
-- `hunt-subdomain-takeover` / `hunt-subdomain` — required primitive for the cookie-domain attack.
+- `hunt-ato` — the role-partitioned antiforgery class (the CSRF angle on the same BFF surface).
+- `hunt-integrations` §5 (subdomain takeover) — required primitive for the cookie-domain attack.
 
 ---
 
@@ -447,6 +456,4 @@ app.post('/api/admin/delete', deleteUser);         // no server-side check
 
 - **`hunt-idor`** — Auth bypass without object-level access is half a finding; pair them. Chain primitive: legacy `/v1/users/{id}` route missing both auth middleware AND ownership check = unauthenticated cross-tenant data read via direct ID substitution → full PII dump from "I am nobody" starting position.
 - **`hunt-ato`** — Auth-bypass primitives feed the ATO funnel. Chain primitive: XMLRPC native-cred acceptance + no rate limit on `wp.getUsersBlogs` → `system.multicall` batching → the argued impact is guessing that bypasses the SSO + MFA the UI enforces. Prove acceptance and batching with our own account only; never credential-stuff.
-- **`hunt-sharepoint`** — The SP equivalent of the WordPress XMLRPC pattern lives here. Chain primitive: `/_vti_bin/Authentication.asmx` anonymous reachable + native Forms-auth credential accepted + zero rate limit = a login path that bypasses custom-branded `customlogin.aspx` protections → FedAuth cookie → full SharePoint farm access. Prove with our own credentials; the missing limit is argued, never exercised.
-- **`security-arsenal`** — Pull the JWT-attack payloads section (alg=none, kid path-traversal, JWK injection, RS256→HS256 key confusion) when JWT validation is the auth wall; pull the SAML signature-stripping section when the SP accepts unsigned assertions.
 - **`triage-validation`** — Run the Pre-Severity Gate before claiming Critical on an "auth bypass" that only enumerates usernames or only reveals a 401-vs-403 differential. Username enumeration alone without lockout-amplification is consistently N/A or Informational on H1.
