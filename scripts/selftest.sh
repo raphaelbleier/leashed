@@ -22,6 +22,15 @@ step "hook and enforcer self-tests"
 "$PY" tools/hooks/budget-guard.py --selftest
 "$PY" tools/hooks/target-guard.py --selftest
 
+step "hooks, gate, intel tools, skills"
+for t in hooks_test gates_test intel_test skills_check; do "$PY" -B "scripts/tests/$t.py"; done
+
+step "enforcer through real mitmproxy flows"
+if docker info >/dev/null 2>&1; then "$PY" -B scripts/tests/enforcer_test.py; else echo "SKIPPED: needs Docker"; fi
+
+step "oob receiver"
+if [ -d oob-worker/node_modules ]; then "$PY" -B scripts/tests/oob_test.py; else echo "SKIPPED: run npm ci in oob-worker/ first"; fi
+
 step "example engagement: lint, verify"
 "$PY" tools/finding-lint $EX/findings/ex-001
 "$PY" tools/evidence-verify $EX/findings/ex-001
