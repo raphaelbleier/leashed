@@ -19,12 +19,19 @@ each concrete request from the source is matched to a path template, one represe
 is kept, requests matching no operation are dropped, and operations without any concrete sample are
 listed as UNSAMPLED (stderr, report). Scope checks and the safety rules below still apply to every pick.
 
+Preconditions: a LIKELY_BOLA / MISSING_AUTH needs a request that is identical except for the credentials (else
+INCONCLUSIVE; see the limitations column); a baseline 401 means a stale session, not an access decision.
+
+--recheck <finding-dir>: before submitting, resend the pinned proof request (GET/HEAD only) as baseline, proof
+identity, baseline. Only a confirmation is recorded (a "verification" evidence row); otherwise nothing is written
+and the exit code is 1. Not for race, timing, blind, stored or multi-step proofs, or single-use values.
+
 Safety: GET/HEAD only unless --allow-writes AND engagements/<slug>/work/authz-allow-writes
 exists. Stops on any enforcer block (X-BB-Enforcer: out of scope / rate limit), a target 429,
 a WAF/bot challenge, or 3 consecutive failed baselines. Secrets from the profile are
 redacted from every output.
 """
-import argparse, datetime as dt, importlib.util, json, os, pathlib, re, subprocess, sys, threading, time
+import argparse, datetime as dt, importlib.util, json, os, pathlib, re, subprocess, sys, tempfile, threading, time
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
 from urllib.parse import urlsplit, parse_qsl
 
@@ -51,6 +58,8 @@ NUM = re.compile(r"^\d{1,12}$")
 HEX = re.compile(r"^[0-9a-f]{16,64}$", re.I)
 ID_NAME = re.compile(r"(?i)(id|uuid|guid|account|basket|cart|order|user|doc|item|profile|invoice|record|msg|message|file|org|team|project|workspace|tenant)")
 TOKEN = re.compile(r"[^a-z0-9_]+")
+CRED_HDR = re.compile(r"(?i)^(proxy-)?authorization$|^cookie$|token|api-?_?key|session|csrf|xsrf|auth|secret|jwt|signature")
+SINGLE_USE = re.compile(r"(?i)csrf|xsrf|nonce|signature|(^|[-_])(sig|otp)$")
 
 
 def object_ids(url, body=None):
@@ -180,6 +189,8 @@ def classify(url, base, other, ident, is_anon, markers_a, markers_x, anon_resp=N
         return res
     if base.get("error"):
         return out(IN, "baseline error: " + base["error"])
+    if base["status"] == 401:
+        return out(IN, "baseline A got 401: stale session, refresh identity A (says nothing about access control)")
     if not (200 <= base["status"] < 300):
         return out(IN, f"baseline A got {base['status']}")
     if error_in_200(base):
@@ -216,6 +227,15 @@ def classify(url, base, other, ident, is_anon, markers_a, markers_x, anon_resp=N
     if sim < 0.35:
         return out(EN, f"divergent body (sim {sim:.2f})")
     return out(IN, f"ambiguous similarity {sim:.2f}")
+
+
+def request_mismatch(base_hdrs, x_hdrs, x_anon):
+    """Names of non-credential headers that make identity X's request differ from the baseline's.
+    anon carries less by design, so only what it has extra counts."""
+    def plain(hdrs):
+        return {(k.lower(), v) for k, v in hdrs if not CRED_HDR.search(k)}
+    a, x = plain(base_hdrs), plain(x_hdrs)
+    return sorted({k for k, _ in (x - a if x_anon else x ^ a)})
 
 
 # ---------- engagement, profile, log ----------
@@ -614,16 +634,96 @@ def write_report(path_md, path_json, meta, rows, red):
     if meta.get("stopped"):
         L.append(f"- **STOPPED: {meta['stopped']}**: partial results; check the target or the enforcer before re-running.")
     L += ["", "Heuristic output, not a finding: confirm every LIKELY_BOLA / MISSING_AUTH by hand with own A/B objects.", "",
-          "| # | verdict | identity | method | url | object ids | A st/len | X st/len | sim | keys | len | reason |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| # | verdict | identity | method | url | object ids | A st/len | X st/len | sim | keys | len | reason | limitations |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (order.get(r["verdict"], 9), r["n"])):
         L.append("| " + " | ".join(md_cell(red(x)) for x in (
             r["n"], r["verdict"], r["identity"], r["method"], r["url"], ", ".join(r["ids"]) or "-",
             f"{r['a_status']}/{r['a_len']}", f"{r['x_status']}/{r['x_len']}",
             "-" if r["sim"] is None else r["sim"], "-" if r["keys"] is None else r["keys"],
-            "-" if r["lenr"] is None else r["lenr"], r["reason"])) + " |")
+            "-" if r["lenr"] is None else r["lenr"], r["reason"], "; ".join(r["limitations"]) or "-")) + " |")
     path_md.write_text("\n".join(L) + "\n")
     path_json.write_text(red(json.dumps({"meta": meta, "rows": rows}, indent=1)) + "\n")
+
+
+# ---------- pre-submit re-check ----------
+def evidence_mod():
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    from dash_lib import evidence
+    return evidence
+
+
+def read_request(path):
+    """A pinned raw request -> (method, url, header pairs)."""
+    head = pathlib.Path(path).read_text(errors="replace").replace("\r\n", "\n").split("\n\n")[0].split("\n")
+    method, target = (head[0].split() + ["", ""])[:2]
+    hdrs = [(k.strip(), v.strip()) for k, sep, v in (ln.partition(":") for ln in head[1:]) if sep]
+    if not target.startswith(("http://", "https://")):
+        target = "https://" + next((v for k, v in hdrs if k.lower() == "host"), "") + target
+    return method.upper(), target, hdrs
+
+
+def recheck(a, eng, idents, base_name, strip, red):
+    """Baseline, proof, baseline. 0 = confirmed and pinned, 1 = not confirmed (nothing written), 2 = stopped."""
+    def no(why):
+        print(f"not confirmed: {red(why)}", file=sys.stderr)
+        return 1
+    evidence = evidence_mod()
+    fdir = pathlib.Path(a.recheck)
+    m = evidence.load(str(fdir)) or {}
+    rows = {r.get("role"): r for r in m.get("rows", [])}  # last row per role wins
+    if "baseline" not in rows or "proof" not in rows:
+        return no("manifest needs a baseline and a proof row (tools/evidence-pin)")
+    method, url, hdrs = read_request(fdir / rows["proof"]["request"])
+    if (method, url) != read_request(fdir / rows["baseline"]["request"])[:2]:
+        return no("baseline and proof are not the same method and URL")
+    if method not in SAFE:
+        return no(f"{method}: only GET/HEAD proofs can be re-checked")
+    u = urlsplit(url)
+    host = (u.hostname or "").lower()
+    if "[REDACTED]" in url or "%5BREDACTED%5D" in url:
+        return no("the URL holds a redacted value")
+    if any(SINGLE_USE.search(k) for k in [k for k, _ in hdrs] + [k for k, _ in parse_qsl(u.query)]):
+        return no("the request carries a single-use value (csrf/nonce/signature)")
+    if not eng.score(host) or eng.path_blocked(host, u.path or "/"):
+        return no(f"{host}{u.path} is not in scope")
+    others = a.identities.split(",") if a.identities else [i for i in idents if i != base_name]
+    if len(others) != 1 or others[0] not in idents or others[0] == base_name:
+        return no("name the one identity of the proof with --identities")
+    x_name = others[0]
+    sent = {i: build_headers(hdrs, idents[i]["headers"], strip)[0] for i in (base_name, x_name)}
+    extra = request_mismatch(sent[base_name], sent[x_name], idents[x_name]["anon"])
+    if extra:
+        return no("requests differ beyond credentials: " + ", ".join(extra))
+    if a.dry_run:
+        print(red(f"would send {method} {url} as {base_name}, {x_name}, {base_name}"))
+        return 0
+    got, rps = [], eng.rps or 1.0
+    for n, ident in enumerate((base_name, x_name, base_name)):
+        if n:
+            time.sleep(1.0 / rps)
+        r = send(method, url, sent[ident])
+        why = stop_reason(r)
+        if why:
+            print(f"STOPPED: {red(why)}", file=sys.stderr)
+            return 2
+        got.append(r)
+    for base in (got[0], got[2]):
+        v = classify(url, base, got[1], x_name, idents[x_name]["anon"], idents[base_name]["markers"], idents[x_name]["markers"])
+        if v["verdict"] not in ("LIKELY_BOLA", "MISSING_AUTH"):
+            return no(f"{v['verdict']}: {v['reason']}")
+    target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    req = "\n".join([f"{method} {target} HTTP/1.1", f"Host: {u.netloc}"]
+                    + [f"{k}: {v}" for k, v in sent[x_name] if k.lower() != "host"]) + "\n\n"
+    res = "\n".join([f"HTTP/1.1 {got[1]['status']}"] + [f"{k}: {v}" for k, v in got[1]["headers"].items()]) + "\n\n" + got[1]["body"]
+    with tempfile.TemporaryDirectory() as tmp:
+        files = [pathlib.Path(tmp) / n for n in ("request.txt", "response.txt")]
+        for f, text in zip(files, (req, res)):
+            f.write_text(red(text))
+        _, row = evidence.pin(str(fdir), "verification", str(files[0]), str(files[1]),
+                              f"recheck as {x_name}: baseline, proof, baseline; {v['verdict']}")
+    print(f"confirmed: {v['verdict']} ({red(v['reason'])}); pinned verification row {row['n']}")
+    return 0
 
 
 # ---------- offline self-test of the classifier ----------
@@ -707,6 +807,7 @@ def main():
     ap.add_argument("--last", type=int, default=300, help="--source caido: scan at most this many newest history entries (default 300)")
     ap.add_argument("--spec", help="OpenAPI file (tools/proxylog2openapi): its operations are the endpoint list, one sample per operation, UNSAMPLED ones listed")
     ap.add_argument("--dry-run", action="store_true", help="list candidate requests, send nothing (with --spec: the chosen representatives + UNSAMPLED)")
+    ap.add_argument("--recheck", metavar="FINDING_DIR", help="re-send the pinned GET/HEAD proof (baseline, proof, baseline); pins a verification row only if confirmed")
     ap.add_argument("--selftest", action="store_true", help="offline classifier/stop/redaction tests, no traffic")
     a = ap.parse_args()
     if a.selftest:
@@ -724,6 +825,8 @@ def main():
     to = dt.date.fromisoformat(a.to) if a.to else frm
     idents, base_name, secrets, strip = load_profile(a.profile or edir / "work/authz-profiles.json")
     red = redactor(secrets)
+    if a.recheck:
+        return recheck(a, eng, idents, base_name, strip, red)
     others = [i for i in (a.identities.split(",") if a.identities else idents) if i != base_name]
     for i in others:
         if i not in idents:
@@ -781,8 +884,10 @@ def main():
         last[0] = time.monotonic()
         return r
     for n, c in enumerate(todo, 1):
-        resp = {}
+        resp, sent, dropped = {}, {}, set()
         for ident in [base_name] + others:
+            sent[ident], d = build_headers(c.get("headers") or [], idents[ident]["headers"], strip)
+            dropped.update(d)
             r = paced(c, ident)
             why = stop_reason(r)
             if why:
@@ -798,7 +903,20 @@ def main():
             x = resp[ident]
             v = classify(c["url"], b, x, ident, idents[ident]["anon"], idents[base_name]["markers"], idents[ident]["markers"],
                          anon_resp=resp.get(anon_name), body=c.get("body"))
-            rows.append({"n": n, "method": c["method"], "url": c["url"], "ids": object_ids(c["url"], c.get("body")), "identity": ident,
+            ids = object_ids(c["url"], c.get("body"))
+            limits = [] if c.get("caido_id") else ["method+URL only: original headers/body not replayed"]
+            if dropped:
+                limits.append("redacted headers not sent: " + ", ".join(sorted(dropped)))
+            if not idents[base_name]["markers"]:
+                limits.append("no A marker")
+            if not ids:
+                limits.append("no object id")
+            extra = request_mismatch(sent[base_name], sent[ident], idents[ident]["anon"])
+            if extra:
+                limits.append("request differs beyond credentials: " + ", ".join(extra))
+                if v["verdict"] in ("LIKELY_BOLA", "MISSING_AUTH"):
+                    v.update(verdict="INCONCLUSIVE", reason="requests not identical except credentials: " + v["reason"])
+            rows.append({"n": n, "method": c["method"], "url": c["url"], "ids": ids, "identity": ident, "limitations": limits,
                          "caido_id": c.get("caido_id"), "req_body_len": len(c.get("body") or ""),
                          "a_status": b["status"], "a_len": len(b["body"]), "x_status": x["status"], "x_len": len(x["body"]),
                          "x_snippet": red(x["body"])[:300], **v})

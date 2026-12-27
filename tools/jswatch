@@ -13,8 +13,13 @@ with the same fetch() (one extra GET, same <= 1 rps pacing) and stored under map
 then runs ONLY on that local file (its own HTTP client is never used: absolute path as -url, proxy
 variables stripped from its environment) and writes the original sources to src/<bundle-sha>/;
 jsluice and the GraphQL/flag extractors run over them (node_modules skipped) and merge into the
-same report. --from-dir also picks up a sibling <file>.map offline. A SourceMap response header is
-not read (fetch() returns no headers).
+same report. --from-dir also picks up a sibling <file>.map offline. A SourceMap response header is used when the
+bundle has no comment: stored in the index on --refetch, or read from a sibling <file>.headers with --from-dir.
+
+Stack: every run also writes engagements/<slug>/work/stack.tsv (input of advisory-feed --stack), offline, from
+node_modules paths in stored source maps and, if a retire.js jsrepository.json is present (Apache-2.0,
+github.com/RetireJS/retire.js; --retire-repo), its version patterns over the stored bundles. Rows whose
+evidence-ref does not start with "jswatch:" are yours and are kept.
 """
 import argparse, base64, datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, time
 LEASHED_DATA = os.environ.get("LEASHED_DATA", "./data")
@@ -26,6 +31,11 @@ LOGDIR = f"{DATA}/proxylog"
 JSLUICE = os.environ.get("JSLUICE") or f"{DATA}/gopath/bin/jsluice"
 SOURCEMAPPER = os.environ.get("SOURCEMAPPER") or f"{DATA}/gopath/bin/sourcemapper"
 SMAP_RE = re.compile(rb'//[#@]\s*sourceMappingURL=(\S+)\s*$')
+HEADER_MAPS = {}  # url -> SourceMap response header seen by fetch()
+PKG = r"(?:@[A-Za-z0-9~-][\w.~-]*/)?[A-Za-z0-9~-][\w.~-]*"
+NM_RE = re.compile(rf"(?:.*/)?node_modules/({PKG})/(.*)$")
+PNPM_RE = re.compile(r"node_modules/\.pnpm/((?:@[^+/@]+\+)?[^+/@]+)@(\d[\w.-]*?(?:\+[\w.-]+?)?)(?:_[^/]*)?/node_modules/")
+VERSION_RE = re.compile(r"\d[\w.+-]{0,40}$")
 SRC_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte")
 
 GQL_RE = re.compile(r'\b(query|mutation|subscription)\s+([A-Za-z_]\w{2,})\s*[({]')
@@ -73,25 +83,29 @@ def log_urls(slug, days):
 def fetch(url):
     """One GET through bb-toolbox (env proxy -> Caido -> enforcer -> VPN). Returns bytes or None."""
     cmd = ["docker", "exec", "bb-toolbox", "curl", "-s", "-m", "40", "--max-filesize", "20000000",
-           "-w", "\n%{http_code}", url]
+           "-w", "\n%header{sourcemap}\n%header{x-sourcemap}\n%{http_code}", url]
     try:
         out = subprocess.run(cmd, capture_output=True, timeout=60).stdout
     except (subprocess.TimeoutExpired, OSError):
         return None
-    body, _, code = out.rpartition(b"\n")
+    parts = out.rsplit(b"\n", 3)
+    body, sm, xsm, code = parts if len(parts) == 4 else (b"", b"", b"", parts[-1])
+    header = (sm.strip() or xsm.strip()).decode("utf-8", "replace")
+    if header:
+        HEADER_MAPS[url] = header
     if code.strip() != b"200":
         print(f"  skip {url}: HTTP {code.strip().decode(errors='replace') or 'none'}", file=sys.stderr)
         return None
     return body
 
 
-def map_url_for(url, body):
-    """Map location for a bundle: last sourceMappingURL comment (same host only), else <url>.map.
+def map_url_for(url, body, header=None):
+    """Map location for a bundle: last sourceMappingURL comment, else the SourceMap header (same host only), else <url>.map.
     Returns (kind, value): ('data', bytes) | ('url', str) | (None, reason)."""
     m = SMAP_RE.search(body[-4096:])
-    if not m:
+    if not m and not header:
         return "url", url.split("?")[0].split("#")[0] + ".map"
-    ref = m.group(1).decode("utf-8", "replace")
+    ref = m.group(1).decode("utf-8", "replace") if m else header
     if ref.startswith("data:"):
         try:
             return "data", base64.b64decode(ref.split(",", 1)[1])
@@ -109,11 +123,13 @@ def recover_sources(store, h, mapbytes):
         sm = json.loads(mapbytes)
     except ValueError:
         return 0
-    if not isinstance(sm, dict) or not sm.get("sources") or not sm.get("sourcesContent"):
+    if not isinstance(sm, dict) or not sm.get("sources"):
         return 0
     mp = f"{store}/maps/{h}.map"
-    with open(mp, "wb") as fh:
+    with open(mp, "wb") as fh:  # kept even without sourcesContent: the paths still name packages
         fh.write(mapbytes)
+    if not sm.get("sourcesContent"):
+        return 0
     out = f"{store}/src/{h}"
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -177,6 +193,88 @@ def extract(path, use_jsluice):
     return {"endpoints": sorted(eps), "secrets": sorted(set(secrets)), "gql": sorted(gql), "flags": sorted(flags)}
 
 
+def map_packages(path):
+    """(name, version or "") from the node_modules paths and package.json contents of one source map."""
+    try:
+        with open(path, "rb") as fh:
+            sm = json.load(fh)
+        sources, contents = sm["sources"], sm.get("sourcesContent") or []
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    found = set()
+    for i, src in enumerate(sources):
+        if not isinstance(src, str):
+            continue
+        pn = PNPM_RE.search(src)
+        if pn:
+            found.add((pn.group(1).replace("+", "/"), pn.group(2)))
+        m = NM_RE.match(src)
+        if not m:
+            continue
+        version = ""
+        if m.group(2) == "package.json" and i < len(contents):
+            try:
+                version = str(json.loads(contents[i]).get("version", ""))
+            except (ValueError, TypeError, AttributeError):
+                pass
+        found.add((m.group(1), version if VERSION_RE.match(version) else ""))
+    return found
+
+
+def retire_patterns(path):
+    """retire.js jsrepository.json -> [(npm name, kind, compiled regex)]; patterns Python cannot read are skipped."""
+    with open(path, encoding="utf-8") as fh:
+        repo = json.load(fh)
+    out = []
+    for key, lib in repo.items():
+        for kind in ("filecontent", "uri", "filename"):
+            for pat in (lib.get("extractors") or {}).get(kind) or []:
+                try:
+                    out.append((lib.get("npmname") or key, kind,
+                                re.compile(pat.replace("§§version§§", r"[0-9][0-9a-z._\-]*"))))
+                except re.error:
+                    continue
+    return out
+
+
+def collect_stack(store, index, patterns):
+    """{(name, version): evidence-ref} over the stored bundles and maps of the current index (no traffic)."""
+    found, done = {}, set()
+    for url, ent in sorted(index.items()):
+        h = ent["hash"]
+        if h in done:
+            continue
+        done.add(h)
+        for pkg in sorted(map_packages(f"{store}/maps/{h}.map")):
+            found.setdefault(pkg, f"jswatch:{h[:12]}:sourcemap")
+        blob = f"{store}/blobs/{h}.js"
+        if not patterns or not os.path.exists(blob):
+            continue
+        with open(blob, "rb") as fh:
+            text = fh.read().decode("utf-8", "replace")
+        path = url.split("?")[0]
+        for name, kind, rx in patterns:
+            m = rx.search({"filecontent": text, "uri": url, "filename": path.rsplit("/", 1)[-1]}[kind])
+            if m and m.groups() and m.group(1) and VERSION_RE.match(m.group(1)):
+                found.setdefault((name, m.group(1)), f"jswatch:{h[:12]}:retire")
+    versioned = {n for n, v in found if v}
+    return {(n, v): ref for (n, v), ref in found.items() if v or n not in versioned}
+
+
+def write_stack(path, found):
+    """Replace our own rows, keep hand-written ones (they also win over ours for the same package)."""
+    old = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            old = fh.read().splitlines()
+    manual = [ln for ln in old if ln.strip() and not ln.startswith("#") and not (ln.split("\t") + [""] * 3)[3].startswith("jswatch:")]
+    mine = {ln.split("\t")[0] for ln in manual}
+    rows = [f"{n}\t{v}\tnpm\t{ref}" for (n, v), ref in sorted(found.items()) if n not in mine]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(["# name\tversion\tecosystem|cpe\tevidence-ref"] + manual + rows) + "\n")
+    return len(rows)
+
+
 def mask(s):
     """Keep reports from carrying whole secrets: first 6 and last 2 chars of long values."""
     return re.sub(r'([A-Za-z0-9_\-+/=.]{12,})', lambda m: m.group(1)[:6] + "..." + m.group(1)[-2:], s)
@@ -216,6 +314,8 @@ def main():
     ap.add_argument("--rps", type=float, default=1.0, help="refetch rate, capped at 1 (default 1)")
     ap.add_argument("--no-sourcemaps", action="store_true", help="with --refetch: do not fetch .map files / recover sources")
     ap.add_argument("--no-jsluice", action="store_true", help="use the regex extractor instead of jsluice")
+    ap.add_argument("--retire-repo", default=os.environ.get("JSWATCH_RETIRE_REPO") or f"{DATA}/retire/jsrepository.json",
+                    help="retire.js jsrepository.json for bundle version detection (default %(default)s)")
     ap.add_argument("--dry-run", action="store_true", help="list bundle URLs found in the log and stop")
     a = ap.parse_args()
 
@@ -251,13 +351,13 @@ def main():
         index[url] = {"hash": h, "seen": now, "size": len(body)}
         return h
 
-    def sourcemap(url, h, body, mapbytes=None):
+    def sourcemap(url, h, body, mapbytes=None, header=None):
         """Recover sources for bundle hash h. mapbytes given = local/offline; else fetch through the chain."""
         if os.path.isdir(f"{store}/src/{h}") or os.path.exists(f"{store}/maps/{h}.none"):
             return  # same bundle content already handled
         mtype, mval = None, None
         if mapbytes is None:
-            mtype, mval = map_url_for(url, body)
+            mtype, mval = map_url_for(url, body, header)
             if mtype == "data":
                 mapbytes = mval
             elif mtype is None:
@@ -290,8 +390,15 @@ def main():
         for p in found:
             b = open(p, "rb").read()
             h = put("file://" + os.path.abspath(p), b)
-            if os.path.isfile(p + ".map"):
-                sourcemap("file://" + os.path.abspath(p), h, b, open(p + ".map", "rb").read())
+            mp = p + ".map"
+            if not os.path.isfile(mp) and os.path.isfile(p + ".headers"):
+                with open(p + ".headers", errors="replace") as fh:
+                    hm = re.search(r"(?im)^(?:x-)?sourcemap:[ \t]*(\S+)", fh.read())
+                if hm:  # a header naming a file outside --from-dir is ignored
+                    ref = os.path.realpath(os.path.join(os.path.dirname(p), hm.group(1)))
+                    mp = ref if ref.startswith(os.path.realpath(a.from_dir) + os.sep) else mp
+            if os.path.isfile(mp):
+                sourcemap("file://" + os.path.abspath(p), h, b, open(mp, "rb").read())
         # A local directory is the full truth for its files: drop file:// entries that vanished.
         present = {"file://" + os.path.abspath(p) for p in found}
         root = "file://" + os.path.abspath(a.from_dir) + "/"
@@ -305,8 +412,10 @@ def main():
             body = paced_fetch(u)
             if body:
                 h = put(u, body)
+                if HEADER_MAPS.get(u):
+                    index[u]["sourcemap_header"] = HEADER_MAPS[u]
                 if not a.no_sourcemaps:
-                    sourcemap(u, h, body)
+                    sourcemap(u, h, body, header=HEADER_MAPS.get(u))
     elif urls:
         missing = [u for u in urls if u not in index]
         if missing:
@@ -335,6 +444,14 @@ def main():
             sx = json.load(open(sp))
             extracts[h] = {k: sorted(set(extracts[h][k]) | set(sx[k])) for k in extracts[h]}
     new_snap = snapshot_from(index, extracts)
+    patterns = []
+    try:
+        patterns = retire_patterns(a.retire_repo)
+    except (OSError, ValueError, AttributeError) as e:
+        print(f"no retire.js repository ({type(e).__name__}): stack rows come from source maps only", file=sys.stderr)
+    os.makedirs(f"{edir}/work", exist_ok=True)
+    n = write_stack(f"{edir}/work/stack.tsv", collect_stack(store, index, patterns))
+    print(f"stack: {n} package rows -> {edir}/work/stack.tsv")
 
     runs = sorted(glob.glob(f"{store}/runs/*.json"))
     prev = json.load(open(runs[-1])) if runs else None

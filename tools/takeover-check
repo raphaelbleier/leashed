@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""takeover-check: offline subdomain-takeover triage from CT names and DNS answers you already have.
+
+  --ct FILE    crt.sh JSON (https://crt.sh/?q=%25.example.com&output=json) or one name per line
+  --dns FILE   name<TAB>cname[<TAB>NXDOMAIN|NOERROR] lines, or DNS-over-HTTPS JSON answers, one per line
+  --scope PAT  in-scope name or *.suffix (repeatable, required); everything else is ignored
+
+No network traffic at all. "candidate" = CNAME to a listed service and the target does not resolve.
+"check" = CNAME to a listed service: at most one request through the chain per name, compare with the
+fingerprint, and only where the program allows takeover testing. "dangling" = unresolved CNAME to an
+unlisted target. Never claim the resource.
+
+Fingerprint list: a subset of the entries marked vulnerable in can-i-take-over-xyz by EdOverflow and
+contributors (https://github.com/EdOverflow/can-i-take-over-xyz), CC BY 4.0; suffixes and texts shortened,
+read 2026-12-27. The entries are community claims, verify before relying on one.
+"""
+import argparse, fnmatch, json, pathlib, sys
+
+# (service, CNAME suffixes, body fingerprint; "NXDOMAIN" = the unresolved target is the sign)
+SERVICES = [
+    ("AWS/Elastic Beanstalk", ("elasticbeanstalk.com",), "NXDOMAIN"),
+    ("AWS/S3", ("s3.amazonaws.com",), "The specified bucket does not exist"),
+    ("Agile CRM", ("agilecrm.com",), "Sorry, this page is no longer available."),
+    ("Anima", ("animaapp.io",), "The page you were looking for does not exist."),
+    ("Bitbucket", ("bitbucket.io",), "Repository not found"),
+    ("Discourse", ("trydiscourse.com",), "NXDOMAIN"),
+    ("Gemfury", ("furyns.com",), "404: This page could not be found."),
+    ("Ghost", ("ghost.io",), "Site unavailable / Failed to resolve DNS path for this host"),
+    ("HatenaBlog", ("hatenablog.com",), "404 Blog is not found"),
+    ("Help Juice", ("helpjuice.com",), "We could not find what you're looking for."),
+    ("Help Scout", ("helpscoutdocs.com",), "No settings were found for this company:"),
+    ("JetBrains YouTrack", ("youtrack.cloud",), "is not a registered InCloud YouTrack"),
+    ("Microsoft Azure", ("cloudapp.net", "cloudapp.azure.com", "azurewebsites.net", "blob.core.windows.net",
+                         "azure-api.net", "azurehdinsight.net", "azureedge.net", "azurecontainer.io",
+                         "database.windows.net", "azuredatalakestore.net", "search.windows.net", "azurecr.io",
+                         "redis.cache.windows.net", "servicebus.windows.net", "visualstudio.com"), "NXDOMAIN"),
+    ("Ngrok", ("ngrok.io",), "Tunnel *.ngrok.io not found"),
+    ("Readme.io", ("readme.io",), "The creators of this project are still working on making everything perfect!"),
+    ("Strikingly", ("s.strikinglydns.com",), "PAGE NOT FOUND."),
+    ("Surge.sh", ("surge.sh",), "project not found"),
+    ("SurveySparrow", ("surveysparrow.com",), "Account not found."),
+    ("Uberflip", ("read.uberflip.com",), "The URL you've accessed does not provide a hub."),
+    ("Uptimerobot", ("stats.uptimerobot.com",), "page not found"),
+    ("Wordpress", ("wordpress.com",), "Do you want to register *.wordpress.com?"),
+    ("Worksites", ("worksites.net",), "Hello! Sorry, but the website you're looking for doesn't exist."),
+]
+
+
+def norm(name):
+    return str(name).strip().rstrip(".").lower()
+
+
+def ct_names(path):
+    text = pathlib.Path(path).read_text(errors="replace")
+    if text.lstrip().startswith("["):
+        entries = [v for e in json.loads(text) for k in ("name_value", "common_name") for v in str(e.get(k) or "").split("\n")]
+    else:
+        entries = text.splitlines()
+    return {n for n in map(norm, entries) if n and "*" not in n and "@" not in n and " " not in n and not n.startswith("#")}
+
+
+def dns_records(path, into):
+    """into: name -> {"cname": [chain], "nx": bool}"""
+    for line in pathlib.Path(path).read_text(errors="replace").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        if line.lstrip().startswith("{"):
+            d = json.loads(line)
+            name = norm(d["Question"][0]["name"])
+            chain = [norm(r["data"]) for r in d.get("Answer") or [] if r.get("type") == 5]
+            nx = d.get("Status") == 3
+        else:
+            parts = line.split()
+            name = norm(parts[0])
+            chain = [norm(parts[1])] if len(parts) > 1 and parts[1] != "-" else []
+            nx = len(parts) > 2 and parts[2].upper() == "NXDOMAIN"
+        rec = into.setdefault(name, {"cname": [], "nx": False})
+        rec["cname"] += [c for c in chain if c not in rec["cname"]]
+        rec["nx"] = rec["nx"] or nx
+
+
+def service_for(chain):
+    for target in chain:
+        for service, suffixes, fingerprint in SERVICES:
+            for s in suffixes:
+                # regional S3 names: bucket.s3.<region>.amazonaws.com, bucket.s3-website-<region>.amazonaws.com
+                s3 = service == "AWS/S3" and target.endswith(".amazonaws.com") and (".s3." in target or ".s3-" in target)
+                if target == s or target.endswith("." + s) or s3:
+                    return service, target, fingerprint
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ct", action="append", default=[], metavar="FILE", help="CT names (repeatable)")
+    ap.add_argument("--dns", action="append", default=[], metavar="FILE", help="DNS answers (repeatable)")
+    ap.add_argument("--scope", action="append", required=True, metavar="PAT", help="name or *.suffix (repeatable)")
+    ap.add_argument("--out", help="also write the report to this file")
+    a = ap.parse_args()
+    records, names = {}, set()
+    try:
+        for f in a.ct:
+            names |= ct_names(f)
+        for f in a.dns:
+            dns_records(f, records)
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError) as e:
+        sys.exit(f"takeover-check: unreadable input: {e}")
+    names |= set(records)
+    names = sorted(n for n in names if any(fnmatch.fnmatchcase(n, norm(p)) for p in a.scope))
+    rank = {"candidate": 0, "dangling": 1, "check": 2}
+    rows = []
+    for n in names:
+        rec = records.get(n)
+        if not rec or not rec["cname"]:
+            continue
+        hit = service_for(rec["cname"])
+        if hit:
+            rows.append(("candidate" if rec["nx"] else "check", n, hit[0], hit[1], hit[2]))
+        elif rec["nx"]:
+            rows.append(("dangling", n, "unlisted", rec["cname"][-1], "-"))
+    rows.sort(key=lambda r: (rank[r[0]], r[1]))
+    missing = [n for n in names if n not in records]
+    L = [f"# Takeover triage: {len(names)} in-scope names, {len(rows)} to look at", "",
+         "Nothing here is a finding. Fingerprints: can-i-take-over-xyz (EdOverflow and contributors), CC BY 4.0.", "",
+         "| name | result | service | CNAME target | expected fingerprint |", "|---|---|---|---|---|"]
+    L += ["| " + " | ".join(str(x).replace("|", "\\|") for x in (n, verdict, svc, target, fp)) + " |"
+          for verdict, n, svc, target, fp in rows]
+    if missing:
+        L += ["", f"## No DNS data ({len(missing)})", ""] + [f"- {n}" for n in missing]
+    text = "\n".join(L) + "\n"
+    sys.stdout.write(text)
+    if a.out:
+        pathlib.Path(a.out).write_text(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
