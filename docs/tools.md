@@ -32,10 +32,10 @@ Everything under `tools/` that is not an enforcer or a hook. The enforcer, hooks
 
 | Tool | What it does | Inputs | Network | Env |
 |---|---|---|---|---|
-| authz-diff | Replays one request per identity (A, B, low role, anon) and classifies the answers (BOLA, missing auth, enforced). `--selftest`, `--dry-run` | proxylog or Caido history, `work/authz-profiles.json`, optional OpenAPI spec | target (through the chain; writes need `--allow-writes`) | `LEASHED_PROXYLOG`, `LEASHED_CAIDO_MCP` |
+| authz-diff | Replays one request per identity (A, B, low role, anon) and classifies the answers (BOLA, missing auth, enforced). `--selftest`, `--dry-run`, `--recheck <finding-dir>` (resends a pinned GET or HEAD proof before submitting) | proxylog or Caido history, `work/authz-profiles.json`, optional OpenAPI spec | target (through the chain; writes need `--allow-writes`) | `LEASHED_PROXYLOG`, `LEASHED_CAIDO_MCP` |
 | access-gaps | Access matrix (route x identity) and producer-to-consumer object flow from Caido history; lists leads. `--selftest` | Caido history via `caido-mcp-server`, `scope.yaml`, `authz-profiles.json` | none (reads the local Caido) | `LEASHED_CAIDO_MCP` |
-| coverage-gaps | Lists untested surfaces of the coverage ledger | `work/coverage.tsv`, `work/surface.md` | none | - |
-| jswatch | Tracks JS bundles of an engagement, extracts endpoints, secrets, GraphQL operations, source maps; diffs against the last run | proxylog, `--from-dir` for local files; `--refetch` fetches bundles | none with `--from-dir`; target with `--refetch` | `JSLUICE`, `SOURCEMAPPER` |
+| coverage-gaps | Lists untested surfaces of the coverage ledger. `--check` fails on an open `[cj:classes]` cell, `--siblings <class> <route>` lists routes not yet tested for a class, `--all` | `work/coverage.tsv`, `work/surface.md`, proxylog; `work/access-gaps.json` for `--siblings` | none | `LEASHED_PROXYLOG` |
+| jswatch | Tracks JS bundles of an engagement, extracts endpoints, secrets, GraphQL operations, source maps; diffs against the last run; writes `work/stack.tsv` (detected packages and versions) | proxylog, `--from-dir` for local files; `--refetch` fetches bundles; `--retire-repo` for version patterns | none with `--from-dir`; target with `--refetch` | `JSLUICE`, `SOURCEMAPPER`, `JSWATCH_RETIRE_REPO` |
 | gql-recover | Blind GraphQL schema recovery (clairvoyance) with a hard throttle | URL, your own wordlist | target | `LEASHED_DATA` |
 | gql-recover-run.py | Container-side helper of gql-recover | - | target | - |
 | proxylog2openapi | Builds an OpenAPI spec of observed endpoints from the proxylog. `--selftest` | proxylog | none | `LEASHED_PROXYLOG`, `MITM2OPENAPI` |
@@ -44,7 +44,11 @@ Everything under `tools/` that is not an enforcer or a hook. The enforcer, hooks
 | apk-endpoints | Extracts endpoints, hosts and key-like strings from local APK/XAPK files | APK path, jadx/Java/apktool under `${LEASHED_DATA}/bin/apk-tools` | none | `JSLUICE` |
 | clientside, clientside-hooks/ | Passive client-side hooks (postMessage, storage, URL-to-DOM sinks) for `playwright-cli`; dump and summary | a Playwright session | target (the browser you drive) | - |
 | docs-grab | Builds and searches an offline corpus of a vendor's public docs for "is this by design?" | vendor repos / `llms.txt` / Wayback pages | platform API (github.com, archive.org) for `fetch`; none for `search` | `LEASHED_DATA` |
-| advisory-feed | n-day feed from github/advisory-database filtered by CWE, package, repo | local clone, updated with `git fetch` | platform API (github.com) unless `--no-update` | `LEASHED_ADVISORY_DIR`, `LEASHED_ADVISORY_STATE` |
+| advisory-feed | n-day feed from github/advisory-database filtered by CWE, package, repo. `--stack work/stack.tsv` ranks known advisories for the detected versions by KEV, EPSS and severity into `work/cve-triage.md`; every row is a lead, not a finding | local clone, updated with `git fetch`; with `--stack` OSV, KEV, EPSS, NVD | platform API; `--no-update` uses only local data and cache. `--stack` sends package names and versions | `LEASHED_ADVISORY_DIR`, `LEASHED_ADVISORY_STATE`, `LEASHED_ADVISORY_CACHE`, `NVD_API_KEY` |
+| depconf-check | Which dependency names are unclaimed on npm or PyPI; `--dry-run` lists the names. Never publishes | manifests, lockfiles, source maps, `stack.tsv` | platform API (public registries, names only) | - |
+| takeover-check | Subdomain-takeover triage from CT names and DNS answers you already have | `--ct`, `--dns`, `--scope` | none | - |
+| scope-lint | Lists every scope entry the enforcer cannot use; exit 1 when a file would disable its engagement | `scope.yaml`, `identity.json` | none | - |
+| oob | Client for your own callback receiver: `new`, `poll`, `list`, `revoke` ([oob.md](oob.md)) | an active engagement with the `oob` capability | your receiver only | `OOB_URL`, `OOB_SECRET` |
 | check-chain.sh | Proves the proxy chain against the harmless echo engagement | `active/selftest-echo` | target (echo hosts only) | - |
 
 ## Target selection and operations
@@ -52,7 +56,7 @@ Everything under `tools/` that is not an enforcer or a hook. The enforcer, hooks
 | Tool | What it does | Inputs | Network | Env |
 |---|---|---|---|---|
 | gate-score | Scores a program on paper before you spend time on it (signup path, pricing, edge, platform limits) | engagement slugs or `--program PLAT:HANDLE` | platform API (Wayback, DoH, platform APIs) | `LEASHED_YWH_CREDITS`, `LEASHED_H1_TRIALS`, `LEASHED_GATESCORE_CACHE` |
-| dupcheck | Duplicate lookup and dup-pressure metric before a write-up | program slug or `PLAT:HANDLE`, keywords | platform API | `H1_API_USER`, `H1_API_TOKEN`, `LEASHED_DUPCHECK_CACHE` |
+| dupcheck | Duplicate lookup and dup-pressure metric before a write-up; `--out <finding-dir>` writes the `dupcheck.txt` the submit gate reads and keeps your `## notes` | program slug or `PLAT:HANDLE`, keywords | platform API | `H1_API_USER`, `H1_API_TOKEN`, `LEASHED_DUPCHECK_CACHE` |
 | radar | What changed in the last day on programs you hunt (scope, vendor releases, schema diffs) | engagements, `watch.json` | platform API | `INTIGRITI_TOKEN`, `LEASHED_RADAR_*` |
 | radar-run | Cron entry point for radar | - | platform API | `LEASHED_DATA` |
 | program-watch | Polls platform program lists, diffs against the last snapshot, ranks new programs into `notes/new-programs.md` | platform data, `program-filters.json` | platform API | `H1_API_*`, `INTIGRITI_TOKEN`, `LEASHED_PROGRAM_FILTERS` |
@@ -72,4 +76,4 @@ report-status and submit-watch (they read the researcher's own submissions throu
 
 ## Checks
 
-`scripts/selftest-tools.sh` compiles every tool, runs `--help` and the built-in selftests, and runs the offline tools on `examples/` (coverage ledger, primitives, proxylog, JS bundle). It works on a scratch copy and leaves the repository unchanged. Tools that need a network, Docker or a platform account (gate-score, legacy-routes, radar, program-watch, submit-watch, report-status, apk-endpoints with jadx, gql-recover, saml-idp, vpn-watchdog) are checked for syntax and `--help` only.
+`scripts/selftest-tools.sh` compiles the tools, runs `--help` and the built-in selftests, and runs the offline tools on `examples/` (coverage ledger, primitives, proxylog, JS bundle). It works on a scratch copy and leaves the repository unchanged. Tools that need a network, Docker or a platform account (gate-score, legacy-routes, radar, program-watch, apk-endpoints with jadx, gql-recover, saml-idp, vpn-watchdog) are checked for syntax and `--help` only. The newer behaviour is covered by the tests under `scripts/tests/`, which `scripts/selftest.sh` runs.
