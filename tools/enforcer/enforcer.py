@@ -526,7 +526,9 @@ else:
             {"user_agent": "-BB-31337", "headers": ["X-HackerOne-Research: me"]}))
         assert load_active(r) == [], "not active, not allowed"
         (r / "active" / "t").touch()
+        (r / "active" / "CHANGELOG.md").touch()
         es = load_active(r)
+        assert [e.slug for e in es] == ["t"]
         assert pick(es, "a.test") and pick(es, "y.a.test") and pick(es, "b.test")
         assert pick(es, "10.1.2.3") and not pick(es, "10.2.0.1")
         assert not pick(es, "x.a.test") and not pick(es, "evil.test") and not pick(es, "a.test.evil")
