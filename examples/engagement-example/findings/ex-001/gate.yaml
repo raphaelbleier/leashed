@@ -1,0 +1,13 @@
+# Submit gate record (keys: tools/dash_lib/gate.py). Fictional, like the rest of the example.
+class: access-control
+impact_demonstrated: A viewer reads the webhook signing secret of the project
+impact_inferred: With the secret the viewer could forge webhook calls (not tested)
+victim: Owner of the project
+evidence_row: 2
+bydesign_quote: Only owners and admins can view project secrets
+bydesign_url: "https://docs.example.com/roles"
+exclusion_quote: none listed
+objection: Settings are readable by every member by design
+objection_answer: The docs restrict secrets to owners and admins, and the secrets route refuses the viewer
+dup_review: ""
+disclosed_checked: "https://example.com/disclosed (nothing for this endpoint)"

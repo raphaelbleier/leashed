@@ -1,0 +1,5 @@
+BASELINE viewer GET /secrets -> 403
+BYPASS   viewer GET /settings -> 200, marker BBMARKER-ex001-a1b2
+CONTROL  anonymous GET /settings -> 401
+PASS
+(fictional example output)

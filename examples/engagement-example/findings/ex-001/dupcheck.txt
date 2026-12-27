@@ -1,4 +1,10 @@
-dupcheck Program A "project settings webhook secret"
+# dupcheck example:program-a  keywords='project settings webhook secret' cwe=-
+date: 2026-01-15
+queries: project settings webhook secret
+pressure: UNKNOWN
+hits: 0
+
+## notes
 disclosed reports: none found
 changelog: no entry for /settings
 (fictional example output)

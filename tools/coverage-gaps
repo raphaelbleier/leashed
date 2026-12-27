@@ -5,27 +5,74 @@ Ledger: engagements/<slug>/work/coverage.tsv, tab-separated, header line optiona
 
     surface  class  outcome  evidence-ref  date
 
-outcome is one of reported, no_issue_found, ruled_out, not_applicable, needs_follow_up.
-evidence-ref is a proxylog ts, a work/test-log.md line or a docs quote. A negative outcome
-(no_issue_found, ruled_out, not_applicable) without one does not count as tested.
+outcome is one of reported, no_issue_found, ruled_out, not_applicable, needs_follow_up, waived:<reason>.
+evidence-ref is a proxylog ts, caido:<id>, <file>[:<line>] in the engagement, a "quoted docs sentence" or a
+URL. A negative outcome (no_issue_found, ruled_out, not_applicable) whose ref is missing or does not exist
+(caido ids are not looked up) does not count as tested.
 
 Crown-jewel surfaces come from work/surface.md: lines tagged [cj] if any exist, otherwise
-every ##/### heading and every bullet that starts with a **bold label**. A surface with no
-ledger row at all (case-insensitive substring match either way) is reported as uncovered.
+every ##/### heading and every bullet that starts with a **bold label**. [cj:idor,authz]
+declares the classes to test on a surface. A surface with no
+ledger row at all (no row whose surface column contains its name, case-insensitive) is reported as uncovered.
 
 Usage:
   tools/coverage-gaps <slug>     gaps for one engagement (substring match on the slug)
-  tools/coverage-gaps --all      one summary line per engagement with a work/ dir
+  tools/coverage-gaps --all      one summary line per engagement
+  ... --check                    also fail on: a [cj] surface without declared classes, a declared surface x class
+                                 cell without a row, needs_follow_up without a reason in the evidence column.
+                                 An engagement with no findings and < 100 proxylog requests needs no ledger.
+  tools/coverage-gaps <slug> --siblings <class> <route>
+                                 routes of work/access-gaps.json not yet tested for that class
+Exit 1 = gaps, 2 = --siblings without access-gaps.json.
 """
 import argparse
+import glob
+import json
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENG = os.path.join(ROOT, "engagements")
+PROXYLOG = os.environ.get("LEASHED_PROXYLOG") or os.environ.get("LEASHED_DATA", "./data") + "/proxylog"
+TRAFFIC_NEEDS_LEDGER = 100  # requests; fewer is recon, not a test session
 OUTCOMES = {"reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"}
 NEGATIVE = {"no_issue_found", "ruled_out", "not_applicable"}
+
+
+_log = None
+
+
+def proxylog():
+    """{engagement: [ts of every logged event]}"""
+    global _log
+    if _log is None:
+        _log = {}
+        for p in glob.glob(os.path.join(PROXYLOG, "proxy-*.jsonl")):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                        _log.setdefault(r.get("engagement"), []).append(str(r.get("ts", "")))
+                    except (ValueError, AttributeError, TypeError):
+                        continue
+    return _log
+
+
+def ref_exists(ref, slug_dir):
+    if re.match(r"caido[: #]\s*\d+$", ref, re.I) or re.search(r'https?://|["\u201c].{8,}["\u201d]', ref):
+        return True
+    if re.match(r"\d{4}-\d\d-\d\dT", ref):
+        return any(t.startswith(ref) for t in proxylog().get(os.path.basename(slug_dir), []))
+    m = re.match(r"(.+?)(?::(\d+))?$", ref)
+    for base in (slug_dir, ROOT) if m else ():
+        p = os.path.join(base, m.group(1))
+        if os.path.isfile(p):
+            if not m.group(2):
+                return True
+            with open(p, "rb") as f:
+                return 0 < int(m.group(2)) <= sum(1 for _ in f)
+    return False
 
 
 def read_ledger(path):
@@ -40,8 +87,25 @@ def read_ledger(path):
                 continue
             row = {"line": n, "surface": cols[0], "class": cols[1], "outcome": cols[2].lower(),
                    "evidence": cols[3], "date": cols[4]}
-            (rows if row["outcome"] in OUTCOMES else bad).append(row)
+            waived = row["outcome"].startswith("waived:") and row["outcome"][7:].strip()
+            (rows if waived or row["outcome"] in OUTCOMES else bad).append(row)
     return rows, bad
+
+
+CJ = r"\[cj(?::([^\]]*))?\]"
+
+
+def declared_classes(path):
+    """{surface: [class, ...]} for the surfaces crown_jewels() returns; [] = none declared."""
+    out = {c: [] for c in crown_jewels(path) or []}
+    if out:
+        with open(path, encoding="utf-8") as f:
+            for l in f.read().splitlines():
+                m = re.search(CJ, l, re.I)
+                if m and m.group(1):
+                    name = re.sub(CJ, "", l, flags=re.I).strip(" -#*").split(":")[0].strip("* ")
+                    out.setdefault(name, []).extend(c.strip() for c in m.group(1).split(",") if c.strip())
+    return out
 
 
 def crown_jewels(path):
@@ -49,7 +113,7 @@ def crown_jewels(path):
         return None
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
-    tagged = [re.sub(r"\[cj\]", "", l, flags=re.I).strip(" -#*") for l in lines if re.search(r"\[cj\]", l, re.I)]
+    tagged = [re.sub(CJ, "", l, flags=re.I).strip(" -#*") for l in lines if re.search(CJ, l, re.I)]
     if tagged:
         return [t.split(":")[0].strip("* ") for t in tagged if t]
     out = []
@@ -68,23 +132,49 @@ def gaps(slug_dir):
         return None, cj
     rows, bad = read_ledger(ledger)
     follow = [r for r in rows if r["outcome"] == "needs_follow_up"]
-    noev = [r for r in rows if r["outcome"] in NEGATIVE and not r["evidence"]]
+    noev = [r for r in rows if r["outcome"] in NEGATIVE and not ref_exists(r["evidence"], slug_dir)]
     surf = [r["surface"].lower() for r in rows]
-    uncovered = [c for c in (cj or []) if not any(c.lower() in s or s in c.lower() for s in surf if s)]
-    return {"rows": rows, "bad": bad, "follow": follow, "noev": noev, "uncovered": uncovered}, cj
+    uncovered = [c for c in (cj or []) if not any(c.lower() in s for s in surf)]
+    done = [r for r in rows if r not in noev and (r["outcome"] != "needs_follow_up" or r["evidence"])]
+    undeclared, cells = [], []
+    for name, classes in declared_classes(os.path.join(work, "surface.md")).items():
+        if not classes:
+            undeclared.append(name)
+        for k in classes:
+            if not any(r["class"].lower() == k.lower() and name.lower() in r["surface"].lower() for r in done):
+                cells.append(f"{name} x {k}")
+    return {"rows": rows, "bad": bad, "follow": follow, "noev": noev, "uncovered": uncovered,
+            "undeclared": undeclared, "open": cells}, cj
 
 
 def fmt(r):
     return f"  L{r['line']}: {r['surface']} x {r['class']} [{r['outcome']}] {r['evidence'] or '-'} {r['date']}".rstrip()
 
 
-def one(slug):
+def needs_ledger(slug_dir):
+    fd = os.path.join(slug_dir, "findings")
+    return (os.path.isdir(fd) and any(not n.startswith(".") for n in os.listdir(fd))
+            or len(proxylog().get(os.path.basename(slug_dir), [])) >= TRAFFIC_NEEDS_LEDGER)
+
+
+def failed(g, cj, check):
+    if not check:
+        return bool(g["follow"] or g["noev"] or g["uncovered"] or g["bad"])
+    return bool(cj is None or not cj or g["noev"] or g["uncovered"] or g["bad"] or g["undeclared"] or g["open"]
+                or any(not r["evidence"] for r in g["follow"]))
+
+
+def resolve(slug):
     hits = sorted(d for d in os.listdir(ENG) if slug in d and os.path.isdir(os.path.join(ENG, d)))
     if not hits:
         sys.exit(f"no engagement matches {slug!r}")
     if len(hits) > 1 and slug not in hits:
         sys.exit("ambiguous: " + ", ".join(hits))
-    name = slug if slug in hits else hits[0]
+    return slug if slug in hits else hits[0]
+
+
+def one(slug, check=False):
+    name = resolve(slug)
     g, cj = gaps(os.path.join(ENG, name))
     print(f"== {name}")
     if g is None:
@@ -97,9 +187,9 @@ def one(slug):
             print("  no surface.md either")
         else:
             print("  surface.md has no [cj] tags, ## headings or **bold** bullets")
-        return 1
+        return int(not check or needs_ledger(os.path.join(ENG, name)))
     print(f"  {len(g['rows'])} rows")
-    for title, key in (("needs_follow_up", "follow"), ("negative without evidence-ref (not tested)", "noev")):
+    for title, key in (("needs_follow_up", "follow"), ("negative without an existing evidence-ref (not tested)", "noev")):
         print(f"  {title}: {len(g[key])}")
         for r in g[key]:
             print("  " + fmt(r))
@@ -113,34 +203,81 @@ def one(slug):
         print(f"  crown-jewel surfaces with no row: {len(g['uncovered'])}")
         for c in g["uncovered"]:
             print("   - " + c)
-    return 1 if (g["follow"] or g["noev"] or g["uncovered"] or g["bad"]) else 0
+    if check:
+        if not cj:
+            print("  no surface.md surfaces: nothing to hold the ledger against")
+        for title, key in (("surfaces with no declared class ([cj:a,b])", "undeclared"), ("open cells", "open")):
+            print(f"  {title}: {len(g[key])}")
+            for c in g[key]:
+                print("   - " + c)
+    return int(failed(g, cj, check))
 
 
-def summary():
-    print("engagement\trows\tfollow_up\tno_evidence\tcj_uncovered")
+def summary(check=False):
+    print("engagement\trows\tfollow_up\tno_evidence\tcj_uncovered" + ("\topen_cells\tresult" if check else ""))
+    rc = 0
     for d in sorted(os.listdir(ENG)):
         p = os.path.join(ENG, d)
-        if not os.path.isdir(os.path.join(p, "work")):
+        if not os.path.isdir(p) or not (os.path.isdir(os.path.join(p, "work")) or needs_ledger(p)):
             continue
         g, cj = gaps(p)
         if g is None:
-            print(f"{d}\t-\t-\t-\t{len(cj) if cj else '-'}\tno coverage.tsv")
+            bad = needs_ledger(p)
+            print(f"{d}\t-\t-\t-\t{len(cj) if cj else '-'}\tno coverage.tsv" + (" (required)" if bad else ""))
         else:
+            bad = failed(g, cj, check)
             uc = len(g["uncovered"]) if cj is not None else "-"
-            print(f"{d}\t{len(g['rows'])}\t{len(g['follow'])}\t{len(g['noev'])}\t{uc}")
+            print(f"{d}\t{len(g['rows'])}\t{len(g['follow'])}\t{len(g['noev'])}\t{uc}"
+                  + (f"\t{len(g['open'])}\t{'FAIL' if bad else 'ok'}" if check else ""))
+        rc |= bool(bad)
+    return int(rc)
+
+
+def siblings(slug, klass, route):
+    work = os.path.join(ENG, resolve(slug), "work")
+    try:
+        with open(os.path.join(work, "access-gaps.json"), encoding="utf-8") as f:
+            matrix = json.load(f)["matrix"]
+    except (OSError, ValueError, KeyError):
+        print("no readable work/access-gaps.json (run tools/access-gaps first)")
+        return 2
+    ledger = os.path.join(work, "coverage.tsv")
+    rows = read_ledger(ledger)[0] if os.path.exists(ledger) else []
+    # whole tokens: /a/{id} is not tested just because /a/{id}/export is
+    tested = {t for r in rows if r["class"].lower() == klass.lower() for t in r["surface"].split()}
+    mine = route.split("/")
+
+    def near(m):
+        other = (m["host"] + m["route"]) if "/" != route[:1] else m["route"]
+        n = 0
+        for a, b in zip(other.split("/"), mine):
+            if a != b:
+                break
+            n += 1
+        return -n
+
+    out = [m for m in matrix if route not in (m["route"], m["host"] + m["route"])
+           and not {m["route"], m["host"] + m["route"]} & tested]
+    print(f"routes not tested for {klass} ({len(out)}), closest to {route} first:")
+    for m in sorted(out, key=lambda m: (near(m), m["host"], m["route"], m["method"])):
+        print(f"  {m['method']} {m['host']}{m['route']}")
+    return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("slug", nargs="?")
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--check", action="store_true", help="strict: declared surface x class cells")
+    ap.add_argument("--siblings", nargs=2, metavar=("CLASS", "ROUTE"))
     a = ap.parse_args()
     if a.all:
-        summary()
-        return 0
+        return summary(a.check)
     if not a.slug:
         ap.error("slug or --all required")
-    return one(a.slug)
+    if a.siblings:
+        return siblings(a.slug, *a.siblings)
+    return one(a.slug, a.check)
 
 
 if __name__ == "__main__":
