@@ -22,6 +22,12 @@ What it does, per tool call:
                  add. Single-shot calls (curl, WebFetch) are paced here, by
                  sleeping on a token bucket kept in the engagement directory.
 
+  scanners       A batch tool runs only when `capabilities.scanner` in the scope
+                 file is on for every host it would hit: `enabled: true`, the
+                 policy sentence (`quote`), its https `source_url` and exact
+                 in-scope `hosts`. Targets that cannot be read from the command
+                 are refused. No mode switches this off.
+
   exploitation   Allowed by default, because that is the job. An explicit
                  `rules.allow_exploit: false` means the program forbids
                  proof-of-concept exploitation, so the hook says so once and
@@ -49,6 +55,7 @@ prints the decision as JSON and always exits 0, for the OpenCode plugin.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -56,6 +63,12 @@ import shlex
 import sys
 import time
 from pathlib import Path
+
+import cmdparse
+
+spec = importlib.util.spec_from_file_location("sg", Path(__file__).with_name("scope-guard.py"))
+sg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sg)
 
 # Tools that send many requests from one invocation, with the flag that paces
 # them and an honest over-estimate of what one default invocation costs. The
@@ -86,6 +99,7 @@ BATCH_TOOLS = {
     "wafw00f":      {"flags": [], "estimate": 50},
 }
 SINGLE_SHOT = {"curl", "wget", "http", "https", "httpie"}
+RATE_FLAGS = {"-rate-limit", "-rl", "-rate", "--rate", "--rate-limit", "--max-rate"}
 
 # Destroying data, locking accounts and knocking a service over. Refused in
 # every mode: no engagement rule makes these acceptable.
@@ -105,10 +119,10 @@ DESTRUCTIVE = [
      "nuclei denial-of-service templates"),
     (re.compile(r"\bnmap\b.*--script[= ]\S*\b(dos|brute|exploit)\b"),
      "nmap intrusive script category (dos, brute or exploit)"),
-    (re.compile(r"\bcurl\b(?=(?:[^|;]*\s)?)[^|;]*\s-X\s*['\"]?DELETE\b", re.I),
+    (re.compile(r"\bcurl\b[^|;]*\s(?:-[A-Za-z]*X|--request)[=\s]*['\"]?DELETE\b", re.I),
      "HTTP DELETE: destroys target data. Prove the access-control flaw with a "
      "read, or create your own object and delete that one"),
-    (re.compile(r"\bcurl\b[^|;]*\s-X\s*['\"]?(TRACE|CONNECT)\b", re.I),
+    (re.compile(r"\bcurl\b[^|;]*\s(?:-[A-Za-z]*X|--request)[=\s]*['\"]?(TRACE|CONNECT)\b", re.I),
      "HTTP TRACE/CONNECT via curl: use a dedicated differential probe instead"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
      "fork bomb"),
@@ -155,6 +169,12 @@ TRAFFIC_EXEC = re.compile(r"scripts/traffic\s+(?:--dir\s+\S+\s+)?exec\b")
 # inside the container cannot be an unrecorded request, and warning about it would
 # train the agent to ignore the one guard that matters.
 TOOLBOX_EXEC = re.compile(r"scripts/leashed\s+(?:--timeout\s+\S+\s+)?(?:sh|run)\b")
+
+
+# the same DELETE without curl; matched against one parsed command, so grep or a note is not a hit
+CLIENT_DELETE = re.compile(r"^(?:\S*/)?(?:wget\b.*\s--method[= ]delete|(?:https?|xhs?|httpie)\b(?:.*\s)?delete)(?=\s|$)",
+                           re.I)
+CODE_DELETE = re.compile(r"\b(?:requests|httpx)\b[^\n;]*?(?:\.delete\s*\(|\.request\s*\(\s*['\"]DELETE\b)")
 
 
 def _segments(command: str) -> list[str]:
@@ -284,63 +304,129 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-WRAPPERS = {"sudo", "timeout", "nice", "nohup", "env", "time", "stdbuf",
-            "proxychains4", "proxychains", "exec", "command"}
-SHELLS = {"bash", "sh", "zsh"}
 INFO_ONLY = {"-h", "--help", "-help", "-version", "--version", "-V"}
-LOOKUPS = {"which", "type", "whereis", "hash", "man"}
+# flags naming a file of targets
+LIST_FLAGS = {"-l", "-list", "--list", "-iL", "--targets", "--target-file", "--input-file",
+              "-dL", "-df"}
+REQUEST_FLAGS = {"sqlmap": {"-r", "--requestfile", "-m"}, "ffuf": {"-request"}}
+# target sources this hook cannot read
+OPAQUE_FLAGS = {"sqlmap": {"-c", "-g", "--configfile"}, "nmap": {"-iR"}}
+NETBLOCK = re.compile(r"^\d[\d.\-]*/\d+$")
 
 
-def _invoked_tool(tokens: list[str]) -> str | None:
-    """The batch tool this one segment runs, or None.
+def _batch_tool(cmd) -> str | None:
+    """The batch tool this command runs, or None.
 
-    Only the command word counts, after env assignments and wrappers like
-    `timeout 60`. Matching any token blocked `command -v katana`,
-    `grep nuclei log` and `nuclei -version`, none of which sends a request,
-    and an agent that cannot check whether a tool exists cannot work.
+    Only the command word counts (or the script an interpreter runs): matching
+    any token blocked `grep nuclei log` and `nuclei -version`.
     """
-    i = 0
-    while i < len(tokens):
-        tok, name = tokens[i], Path(tokens[i]).name
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-            i += 1
-        elif name in LOOKUPS or (name == "command" and i + 1 < len(tokens)
-                                 and tokens[i + 1] in {"-v", "-V"}):
-            return None
-        elif name in WRAPPERS:
-            i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or tokens[i][:1].isdigit()):
-                i += 1
-        elif name in SHELLS and "-c" in tokens[i + 1:]:
-            inner = tokens[tokens.index("-c", i + 1) + 1:]
-            return classify(inner[0])[0] if inner else None
-        elif name == "xargs":
-            # xargs flags take arguments (-I {}, -P 4): look for the tool anywhere after.
-            return next((Path(t).name for t in tokens[i + 1:] if Path(t).name in BATCH_TOOLS), None)
-        else:
-            # Redirections (`2>&1`, `>out`) are not arguments to the tool.
-            args = {t for t in tokens[i + 1:] if not re.match(r"^(\d*>|&>|<)", t)}
-            if name in BATCH_TOOLS and not (args and args <= INFO_ONLY):
-                return name
-            return None
+    name, args = cmd.name, cmd.argv[1:]
+    if name in cmdparse.INTERPRETERS:
+        for at, arg in enumerate(args):
+            if not arg.startswith("-") or arg == "-m":
+                name, args = Path("".join(args[at + (arg == "-m"):][:1])).stem, args[at + 1:]
+                break
+    if name in BATCH_TOOLS and not (args and set(args) <= INFO_ONLY):
+        return name
     return None
+
+
+def batch_commands(cmds) -> list:
+    return [(cmd, tool) for cmd in cmds for tool in [_batch_tool(cmd)] if tool]
 
 
 def classify(command: str) -> tuple[str | None, int]:
     """(batch tool name or None, estimated request count) for this command."""
-    try:
-        tokens = shlex.split(command, comments=False, posix=True)
-    except ValueError:
-        tokens = command.split()
-    for seg in _segments(re.sub(r"\$\(|`|\)", "\n", command)):
-        name = _invoked_tool(_tokens(seg))
-        if name:
-            return name, int(BATCH_TOOLS[name]["estimate"])
+    for _, tool in batch_commands(cmdparse.parse(command)):
+        return tool, int(BATCH_TOOLS[tool]["estimate"])
     urls = len(URL_RE.findall(command))
-    for tok in tokens:
+    for tok in _tokens(command):
         if Path(tok).name in SINGLE_SHOT:
             return None, max(1, urls)
     return None, urls  # 0 means this call sends nothing we can see
+
+
+def scanner_hosts(scope_file: Path | None) -> set[str]:
+    """Hosts the scanner capability is on for. Anything invalid means none."""
+    if not scope_file:
+        return set()
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(scope_file.read_text(encoding="utf-8", errors="replace"))
+        caps = data.get("capabilities")
+        if caps is None:
+            return set()
+        if scope_file.name == "active-scope.yaml":  # already validated by the enforcer
+            hosts = [h for c in caps.values() for h in (c.get("scanner") or {}).get("hosts", [])]
+        else:
+            entry = caps.get("scanner")
+            if entry is None:
+                return set()
+            quote, url, hosts = entry.get("quote"), entry.get("source_url"), entry.get("hosts")
+            if not (entry.get("enabled") is True
+                    and isinstance(quote, str) and len(quote.strip()) >= 20
+                    and isinstance(url, str) and re.match(r"https://[^/\s]+\.[^\s]+$", url)
+                    and isinstance(hosts, list)):
+                raise ValueError("needs enabled: true, a quote, an https source_url and hosts")
+        good = set()
+        for host in hosts:
+            name = host.lower().rstrip(".") if isinstance(host, str) else ""
+            if "*" in name or sg.norm_host(name) != name or not sg.in_scope(
+                    name, data.get("in_scope") or [], data.get("out_of_scope") or []):
+                raise ValueError(f"host {host!r} is not an exact in-scope name")
+            good.add(name)
+        return good
+    except Exception as exc:
+        print(f"LEASHED BUDGET GUARD: scanner capability off ({scope_file}): {exc}", file=sys.stderr)
+        return set()
+
+
+def scan_targets(cmd, tool: str) -> set[str] | None:
+    """Every host this scanner run would hit, or None when that cannot be told."""
+    if cmd.dynamic:
+        return None
+    args = cmd.argv[1:]
+    hosts = set()
+    for at, arg in enumerate(args):
+        flag, eq, value = arg.partition("=")
+        if flag in OPAQUE_FLAGS.get(tool, ()) or NETBLOCK.match(arg):
+            return None
+        is_list = flag in LIST_FLAGS
+        if not (is_list or flag in REQUEST_FLAGS.get(tool, ())):
+            continue
+        path = value if eq else "".join(args[at + 1:at + 2])
+        # a path inside a container names a different file than the same path here
+        if cmd.box is not None:
+            return None
+        listed = sg._from_file(path)
+        if is_list and listed:
+            # one line the reader cannot parse would be a target nobody checked
+            lines = [x.strip() for x in Path(path).read_text(errors="replace").splitlines()]
+            if not all(sg.extract_hosts(x) for x in lines if x and not x.startswith("#")):
+                return None
+        if not listed:
+            return None
+        hosts |= {h for h, _ in listed}
+    words = [part for word in cmd.argv for part in word.split(",") if part]
+    hosts |= {h for h, _ in sg.command_hosts(cmdparse.Cmd(words, cmd.box, cmd.body))}
+    return hosts or None
+
+
+def _scanner_refusal(scans, scope_file: Path | None) -> str | None:
+    allowed = scanner_hosts(scope_file) if scans else set()
+    for cmd, tool in scans:
+        hosts = scan_targets(cmd, tool)
+        if hosts is None:
+            why = f"{tool}: its targets cannot be read from the command"
+        elif hosts - allowed:
+            why = f"{tool}: scanner capability is off for {', '.join(sorted(hosts - allowed))}"
+        else:
+            continue
+        return ("⛔ LEASHED BUDGET GUARD: batch scanner refused.\n"
+                f"    {why}.\n"
+                "    It needs capabilities.scanner in scope.yaml: enabled: true, the policy\n"
+                "    sentence that allows it (quote), its https source_url and the exact hosts.")
+    return None
 
 
 def _paced(command: str, tool: str, limit: float) -> tuple[bool, str]:
@@ -348,18 +434,18 @@ def _paced(command: str, tool: str, limit: float) -> tuple[bool, str]:
     flags = BATCH_TOOLS[tool]["flags"]
     if not flags:
         return True, ""
-    for flag in flags:
-        m = re.search(re.escape(flag) + r"[= ]+(\d+(?:\.\d+)?)", command)
-        if m:
-            # -T (nmap timing) and --delay (seconds between requests) are not
-            # requests per second; a present flag is accepted as deliberate
-            # pacing, and only a rate-shaped flag is compared to the limit.
-            if flag in {"-rate-limit", "-rl", "-rate", "--rate",
-                        "--rate-limit", "--max-rate"}:
-                if float(m.group(1)) > limit:
-                    return False, (f"{tool} is set to {m.group(1)} req/s but the "
-                                   f"scope allows {limit:g}")
-            return True, ""
+    found = [(m.start(), flag, m.group(1)) for flag in flags
+             for m in re.finditer(re.escape(flag) + r"[= ]+(\d+(?:\.\d+)?)", command)]
+    if found:
+        # -T (nmap timing) and --delay (seconds between requests) are not
+        # requests per second; a present flag is accepted as deliberate
+        # pacing, and only a rate-shaped flag is compared to the limit.
+        rates = sorted(f for f in found if f[1] in RATE_FLAGS)
+        # a tool takes the last value of a repeated flag
+        if rates and float(rates[-1][2]) > limit:
+            return False, (f"{tool} is set to {rates[-1][2]} req/s but the "
+                           f"scope allows {limit:g}")
+        return True, ""
     return False, (f"{tool} has no pacing flag, so it will run at its own default "
                    f"rate and ignore the scope's {limit:g} req/s. Add "
                    f"{' or '.join(flags)}")
@@ -403,8 +489,18 @@ def check(command: str, charge: bool = False) -> dict:
     # still refused as a whole, since a hook cannot run half a script, but the
     # message now quotes the segment responsible so the agent can resend
     # without it instead of guessing.
-    for segment in _segments(command):
-        for pattern, why in DESTRUCTIVE:
+    cmds = cmdparse.parse(command)
+    # the parsed words too: quoting and `sh -c` must not hide a match
+    checks = [(s, DESTRUCTIVE) for s in _segments(command) + [" ".join(c.argv) for c in cmds]]
+    why_delete = "HTTP DELETE: destroys target data. Create your own object to prove a delete flaw"
+    for c in cmds:
+        checks.append((" ".join([c.name, *c.argv[1:]]), [(CLIENT_DELETE, why_delete)]))
+        if c.name in cmdparse.INTERPRETERS:
+            checks.append((" ".join(c.argv) + "\n" + c.body, [(CODE_DELETE, why_delete)]))
+    for segment, rules in checks:
+        if out["message"]:
+            break
+        for pattern, why in rules:
             if pattern.search(segment):
                 mode = os.environ.get("LEASHED_DESTRUCTIVE", "block")
                 shown = segment.strip()
@@ -419,14 +515,26 @@ def check(command: str, charge: bool = False) -> dict:
                     "brute force, no denial of service. Find a read-only or "
                     "self-owned-object proof, or report the class as unconfirmed.")
                 out["action"] = "warn" if mode == "warn" else "block"
-                return out
+                if out["action"] == "block":
+                    return out
+                break
+
+    scans = batch_commands(cmds)
+    refusal = _scanner_refusal(scans, _scope_file())
+    if refusal:
+        out.update(action="block", message=refusal)
+        return out
 
     loaded = load_rules()
     if not loaded:
+        path = sg.missing_scope()
+        if path and (scans or any(c.name in SINGLE_SHOT for c in cmds)):
+            out.update(action="block", message=(
+                f"⛔ LEASHED BUDGET GUARD: LEASHED_SCOPE names a missing file: {path}"))
         return out
     scope_file, rules = loaded
 
-    if DESTRUCTIVE_SCOPED.search(command):
+    if out["message"] is None and DESTRUCTIVE_SCOPED.search(command):
         out["message"] = (
             "⚠️  LEASHED BUDGET GUARD: this call names an operation that changes or "
             "removes something.\n"
@@ -466,8 +574,8 @@ def check(command: str, charge: bool = False) -> dict:
         if out["action"] == "block":
             return out
 
-    if tool and limit:
-        ok, why = _paced(command, tool, limit)
+    for cmd, name in scans if limit else ():
+        ok, why = _paced(shlex.join(cmd.argv), name, limit)
         if not ok:
             out.update(action="warn" if mode != "block" else "block", message=(
                 "⛔ LEASHED BUDGET GUARD: unpaced batch tool.\n"
@@ -524,8 +632,11 @@ def _selftest() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         scope = Path(td) / "scope.yaml"
+        cap = ("capabilities:\n  scanner:\n    enabled: true\n"
+               "    quote: 'Automated scanning is permitted on this host.'\n"
+               "    source_url: https://example.com/policy\n    hosts: [a.test]\n")
         scope.write_text("target: a.test\nin_scope:\n  - a.test\n"
-                         "rules:\n  rate_limit_rps: 5\n  allow_exploit: false\n")
+                         "rules:\n  rate_limit_rps: 5\n  allow_exploit: false\n" + cap)
         os.environ["LEASHED_SCOPE"] = str(scope)
         os.environ.pop("LEASHED_DESTRUCTIVE", None)
         os.environ.pop("LEASHED_BUDGET_ENFORCE", None)
@@ -586,7 +697,7 @@ def _selftest() -> int:
 
         # no scope key at all: exploitation just runs
         loose = Path(td) / "loose.yaml"
-        loose.write_text("in_scope:\n  - a.test\nrules:\n  rate_limit_rps: 5\n")
+        loose.write_text("in_scope:\n  - a.test\nrules:\n  rate_limit_rps: 5\n" + cap)
         os.environ["LEASHED_SCOPE"] = str(loose)
         want(check("ysoserial CommonsCollections1 x")["action"], "allow",
              "exploitation allowed by default")
@@ -621,11 +732,10 @@ def main() -> int:
             charge, argv = True, argv[1:]
         print(json.dumps(check(" ".join(argv), charge=charge)))
         return 0
-    try:
-        event = json.load(sys.stdin)
-    except Exception:
+    event = cmdparse.read_event("budget guard")
+    if event is None:
         return 0
-    tool_input = event.get("tool_input", {}) or {}
+    _, tool_input = event
     command = tool_input.get("command") or tool_input.get("url") or ""
     if not command:
         return 0

@@ -45,6 +45,8 @@ import shlex
 import sys
 from pathlib import Path
 
+import cmdparse
+
 # Container plumbing, never a real target: these are how the toolbox reaches
 # the host, not hosts the engagement could authorize.
 PLUMBING = {"leashed-toolbox", "host.docker.internal"}
@@ -362,16 +364,80 @@ def _from_file(path: str) -> set[tuple[str, int | None]]:
     return found
 
 
+# [user@]host[:port][/path], the scheme-less form every network client takes
+ENDPOINT = re.compile(r"^(?:[^/@\s]*@)?(\[[0-9a-fA-F:]+\]|[^/:?#\s\[\]]+)(?::(\d{1,5}))?([/?#].*)?$")
+SCP = re.compile(r"^(?:[^/@\s:]+@)?([^/:@\s]+):(?!//)")
+# flags whose value is a local file or a format string, never a destination
+LOCAL_VALUE = {"-o", "--output", "-w", "-F", "-b", "-c", "-K", "-E", "--cacert", "--cert", "--key"}
+
+
+def command_hosts(cmd) -> set[tuple[str, int | None]]:
+    """(host, port) pairs one parsed network command names.
+
+    host/path and host:port are only read here: in an arbitrary command they
+    are as likely a file path or an image tag as a destination.
+    """
+    found = _from_text(shlex.join(cmd.argv))
+    if cmd.body:
+        found |= _from_text(cmd.body)
+    prev = ""
+    for arg in cmd.argv[1:]:
+        skip, prev = prev in LOCAL_VALUE, arg
+        m = None if skip or "://" in arg or arg.startswith(("-", "/", ".", "~")) else ENDPOINT.match(arg)
+        if not m or not (m.group(2) or m.group(3)):
+            continue
+        if cmd.name in cmdparse.INTERPRETERS and Path(arg).exists():
+            continue  # `python3 dir.d/x.py`
+        host = norm_host(m.group(1))
+        if host and (_is_ip(host) or host in LOOPBACK or host in PLUMBING
+                     or (HOSTLIKE.match(host) and not _looks_like_file(host))):
+            found.add((host, int(m.group(2)) if m.group(2) else None))
+    if cmd.name == "git":  # git@host:org/repo, no scheme and no port
+        for arg in cmd.argv[1:]:
+            m = SCP.match(arg)
+            host = norm_host(m.group(1)) if m else None
+            if host and HOSTLIKE.match(host) and not _looks_like_file(host):
+                found.add((host, None))
+    # `--delay 0.5` is not a host
+    return {(h, p) for h, p in found if _is_ip(h) or not re.fullmatch(r"[\d.]+", h)}
+
+
+def missing_scope() -> str | None:
+    """$LEASHED_SCOPE when it names a file that is not there, else None."""
+    path = os.environ.get("LEASHED_SCOPE")
+    return path if path and not Path(path).exists() else None
+
+
+def sends(cmds) -> bool:
+    """True when one of these commands would put traffic on the network."""
+    return any(c.name in cmdparse.CLIENTS or (c.name in cmdparse.NET and command_hosts(c))
+               for c in cmds)
+
+
 def extract_hosts(command: str) -> set[str]:
     """Backwards-compatible host-only view (used by the self-test and the plugin)."""
     return {h for h, _ in _from_text(str(command))}
+
+
+def _has_path(pattern: str) -> bool:
+    """True for an entry that names only a part of a host, such as app.example.com/admin."""
+    pattern = pattern.strip().split("://")[-1]
+    try:
+        ipaddress.ip_network(pattern, strict=False)
+        return False  # the slash of a CIDR block
+    except ValueError:
+        return pattern.partition("/")[2].strip("/") not in ("", "*")
 
 
 def _match(host: str, pattern: str) -> bool:
     host = (norm_host(host) or host.lower().strip())
     pattern = pattern.lower().strip()
     # a scope entry may carry a scheme or a port: http://app.example.com:8443
-    pattern = pattern.split("://")[-1].split("/")[0]
+    pattern = pattern.split("://")[-1]
+    try:
+        ipaddress.ip_network(pattern, strict=False)  # keep the slash of a CIDR block
+    except ValueError:
+        pattern = pattern.split("/")[0]
     if pattern.count(":") == 1 and pattern.rsplit(":", 1)[1].isdigit():
         pattern = pattern.rsplit(":", 1)[0]
     pattern = pattern.strip("[]").rstrip(".")
@@ -387,7 +453,8 @@ def _match(host: str, pattern: str) -> bool:
 
 
 def in_scope(host: str, in_list, out_list) -> bool:
-    if any(_match(host, p) for p in out_list):
+    # an excluded path leaves its host in scope; the enforcer refuses the path itself
+    if any(_match(host, p) for p in out_list if not _has_path(p)):
         return False
     return any(_match(host, p) for p in in_list)
 
@@ -409,12 +476,21 @@ def _lab_mode(in_list) -> bool:
 def check(command: str) -> dict:
     """Shared core: which hosts in `command` are out of the active scope."""
     result = {"offenders": [], "scope": None, "in_scope": [], "message": None}
+    cmds = cmdparse.parse(str(command))
     loaded = load_scope()
     if not loaded:
+        path = missing_scope()
+        if path and sends(cmds):
+            result.update(missing=True, message=(
+                f"⛔ LEASHED SCOPE GUARD: LEASHED_SCOPE names a missing file: {path}\n"
+                "    Nothing is authorized until that file exists."))
         return result  # no active engagement scope; nothing to check
     scope_file, in_list, out_list, ports = loaded
     result.update(scope=str(scope_file), in_scope=list(in_list))
     pairs = _from_text(str(command))
+    for cmd in cmds:
+        if cmd.name in cmdparse.NET:
+            pairs |= command_hosts(cmd)
     lab = _lab_mode(in_list)
     # Plumbing is never a target. Loopback in lab mode is an authorized host,
     # but its port still has to be in the list: a lab scope pinned to one port
@@ -605,20 +681,20 @@ def main() -> int:
     if sys.argv[1:2] == ["--check"]:
         print(json.dumps(check(" ".join(sys.argv[2:]))))
         return 0
-    try:
-        event = json.load(sys.stdin)
-    except Exception:
+    event = cmdparse.read_event("scope guard")
+    if event is None:
         return 0
-    tool_input = event.get("tool_input", {}) or {}
+    _, tool_input = event
     command = tool_input.get("command") or tool_input.get("url") or ""
     if not command:
         return 0
 
-    msg = check(str(command))["message"]
+    result = check(str(command))
+    msg = result["message"]
     if not msg:
         return 0
 
-    mode = os.environ.get("LEASHED_SCOPE_ENFORCE", "warn")
+    mode = "block" if result.get("missing") else os.environ.get("LEASHED_SCOPE_ENFORCE", "warn")
     if mode == "block":
         # exit code 2 blocks the tool call and feeds stderr back to Claude
         print(msg, file=sys.stderr)
