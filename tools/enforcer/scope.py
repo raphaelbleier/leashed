@@ -449,6 +449,8 @@ def load_active(root: Path) -> list[Engagement]:
     out = []
     active = root / "active"
     for name in sorted(os.listdir(active)) if active.is_dir() else []:
+        if name.endswith(".md"):  # the activation log lives next to the links
+            continue
         try:
             eng = load_engagement(root / "engagements" / name)
         except Exception as e:  # never let one engagement take the others' rules down
