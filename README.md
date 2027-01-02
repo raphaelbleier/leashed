@@ -128,8 +128,9 @@ The network layer is stricter than before. Do this before the next session.
 
 From the private workflow that these guards came from (details in [docs/lessons.md](docs/lessons.md)):
 
-- 143 engagement directories, about 45 with real authenticated testing, 27 finding records, over about one month.
-- 17 findings were validated at the first retrospective. Four of 27 records were false positives or by-design claims,
+- 143 engagement directories, about 45 with real authenticated testing, 40 findings, between 17 November
+  2026 and 2 January 2027.
+- 17 findings were validated at the first retrospective. Four of the 40 findings were false positives or by-design claims,
   and the independent reproduction caught all four before submission. Submitted reports still drew duplicate,
   informative and not-applicable closures.
 - 13 of 17 validated findings were one pattern: an identity denied on the primary path and allowed on a sibling path.

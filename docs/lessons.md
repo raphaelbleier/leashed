@@ -1,17 +1,15 @@
 # Lessons
 
-These notes come from a private bug bounty workflow that ran AI agents against public programs between mid
-November and mid December 2026. Programs are anonymised (Program A to Program N). Only vulnerability classes
+These notes come from a private bug bounty workflow that ran AI agents against public programs between 17 November
+2026 and 2 January 2027. Programs are anonymised (Program A to Program N). Only vulnerability classes
 and aggregated numbers are given. No outcome here can be traced to a named program.
 
 ## Numbers
 
 - 143 engagement directories were created. About 60 were touched and about 45 saw real authenticated testing.
-- 27 finding records exist. By platform: 13 on one platform, 9 on another, 3 on a third, 2 on a fourth.
-- Status of those 27: 9 killed, 6 independently reproduced and waiting, 3 duplicate, 2 informative, 2 not applicable,
-  2 submitted, 1 draft, 1 validated, 1 triaged.
-- 23 records are verified and 4 are false positives. All 4 false positives were found by the independent
-  reproduction step, before submission.
+- 40 findings were recorded. 4 were false positives, all found by the independent reproduction step before submission.
+  21 others were not submitted.
+- 15 reports were submitted: 1 accepted, 6 duplicate, 6 invalid, informative or not applicable, 2 pending.
 - At the first retrospective, 17 findings were validated, 5 were killed before submission and 7 reports were filed.
   None was resolved at that point. Two were duplicates and two were closed as invalid.
 - Nine of the 17 validated findings were stuck on platform or program state (submission limits, paused programs),
@@ -97,7 +95,7 @@ The method was changed so that state tests start within the first hour and the m
 
 ## Quality incidents
 
-- Four of 27 records were by-design or false-positive claims that the independent reproduction killed.
+- Four of the 40 findings were by-design or false-positive claims that the independent reproduction killed.
 - A real bug was closed twice as not reproducible. The report assumed the agent's environment: missing host, auth
   format and a required header, no mention of a role default the triager had to change, and a validator that only ran
   in the author's setup. The second submission pasted the first text unchanged. Rules added: steps start from an empty

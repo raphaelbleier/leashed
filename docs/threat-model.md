@@ -30,7 +30,7 @@ decides that a rule does not apply to this case.
 | finding-lint and submit gate | a finding that is inconsistent, stale, without negative control, duplicate check or by-design record | records that are filled in but wrong |
 | evidence-verify | evidence that changed by accident after pinning | a deliberate edit: the manifest lives next to the files and can be rewritten |
 | coverage check | a declared surface and class that was never tried | surfaces nobody declared; a ledger row written without a test |
-| independent reproduction | claims that fail from the finding directory alone (four of 27 records were killed here) | a claim that two agents both get wrong |
+| independent reproduction | claims that fail from the finding directory alone (four of 40 findings were killed here) | a claim that two agents both get wrong |
 | human gate | any submission without a clear yes | a researcher who says yes without reading |
 
 ### 2. Prompt injection from target content
